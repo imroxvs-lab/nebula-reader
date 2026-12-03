@@ -2,7 +2,7 @@
 // distribuyen con Nebula Reader:
 // - crates de Rust enlazados en el ejecutable (`cargo tree -e normal`);
 // - paquetes de JavaScript incluidos en la interfaz (y sus dependencias);
-// - PDFium y UnRAR, con el texto completo de su licencia.
+// - PDFium, UnRAR y la parte IJG de jpeg-encoder, con el texto completo de su licencia.
 //
 // Uso: npm run licenses   (requiere haber ejecutado antes scripts\fetch-pdfium.ps1)
 import { execFileSync } from "node:child_process";
@@ -65,6 +65,7 @@ const fullText = (title, path) =>
       })();
 
 const unrarDir = manifestDir("unrar_sys");
+const jpegEncoderDir = manifestDir("jpeg-encoder");
 const doc = `# Licencias de terceros
 
 Nebula Reader (licencia MIT) incluye o enlaza los componentes de terceros
@@ -73,11 +74,14 @@ siguientes. Archivo generado con \`npm run licenses\`; no editar a mano.
 Las licencias MPL-2.0 que aparecen son de dependencias de Tauri; su código
 fuente está disponible públicamente en sus repositorios.
 
-## Componentes nativos con licencia propia
+## Componentes con licencia propia
 
 - **PDFium** (lectura de PDF), binarios de https://github.com/bblanchon/pdfium-binaries — texto completo más abajo.
 - **UnRAR** (lectura de CBR), de RARLAB, incluido a través del crate \`unrar_sys\` — texto completo más abajo.
   Permite usar el código para extraer archivos RAR, pero no para recrear el algoritmo de compresión RAR.
+- **jpeg-encoder** (codificación de las páginas PDF): parte de su código deriva del software del
+  Independent JPEG Group. *This software is based in part on the work of the Independent JPEG Group.*
+  Texto completo de la licencia IJG más abajo.
 
 ## Crates de Rust (${crates.size})
 
@@ -88,7 +92,8 @@ ${table(crates.values())}
 ${table(npm.values())}
 
 ${fullText("Licencia de PDFium", join(root, "src-tauri", "resources", "pdfium", "LICENSE"))}
-${fullText("Licencia de UnRAR", join(unrarDir ?? "", "vendor", "unrar", "license.txt"))}`;
+${fullText("Licencia de UnRAR", join(unrarDir ?? "", "vendor", "unrar", "license.txt"))}
+${fullText("Licencia IJG de jpeg-encoder", join(jpegEncoderDir ?? "", "LICENSE-IJG"))}`;
 
 writeFileSync(join(root, "THIRD_PARTY_LICENSES.md"), doc);
 console.log(`THIRD_PARTY_LICENSES.md: ${crates.size} crates, ${npm.size} paquetes npm`);

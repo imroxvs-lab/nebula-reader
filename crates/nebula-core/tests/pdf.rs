@@ -48,6 +48,12 @@ macro_rules! require_engine {
 }
 
 fn write_pdf(dir: &Path, pages: u32) -> PathBuf {
+    write_rotated_pdf(dir, pages, 0)
+}
+
+/// PDF A4 con el número de página en Helvetica 72 en (200, 400) y la rotación
+/// de página indicada (`/Rotate`).
+fn write_rotated_pdf(dir: &Path, pages: u32, rotate: u32) -> PathBuf {
     let mut objects = vec![
         "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
         format!(
@@ -61,7 +67,7 @@ fn write_pdf(dir: &Path, pages: u32) -> PathBuf {
     ];
     for page in 1..=pages {
         objects.push(format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] \
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Rotate {rotate} \
              /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>",
             6 + (page - 1) * 2
         ));
@@ -164,5 +170,63 @@ fn missing_pdf_is_an_io_error() {
     assert!(matches!(
         engine.info(&dir.path().join("no.pdf")),
         Err(CoreError::Io { .. })
+    ));
+}
+
+#[test]
+fn raw_render_matches_jpeg_dimensions() {
+    let engine = require_engine!();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let raw = engine
+        .render_raw(&write_pdf(dir.path(), 1), 0, 600)
+        .expect("render");
+    let jpeg = raw.to_jpeg().expect("jpeg");
+    assert_eq!(
+        (raw.width(), raw.height(), jpeg.width, jpeg.height),
+        (600, 849, 600, 849)
+    );
+}
+
+fn in_range(value: f32, low: f32, high: f32) -> bool {
+    (low..=high).contains(&value)
+}
+
+#[test]
+fn text_is_positioned_relative_to_the_page() {
+    let engine = require_engine!();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let text = engine.text(&write_pdf(dir.path(), 3), 1).expect("texto");
+    let [span] = text.spans.as_slice() else {
+        panic!("se esperaba un fragmento: {text:?}");
+    };
+    // «2» en (200, 400) pt de una página de 595 × 842 pt, origen abajo.
+    assert_eq!(span.text.trim(), "2");
+    assert!(in_range(span.x, 0.30, 0.37), "{span:?}");
+    assert!(in_range(span.y, 0.40, 0.50), "{span:?}");
+    assert!(in_range(span.y + span.h, 0.50, 0.56), "{span:?}");
+}
+
+#[test]
+fn text_follows_page_rotation() {
+    let engine = require_engine!();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let text = engine
+        .text(&write_rotated_pdf(dir.path(), 1, 90), 0)
+        .expect("texto");
+    let [span] = text.spans.as_slice() else {
+        panic!("se esperaba un fragmento: {text:?}");
+    };
+    // Girada 90° a la derecha: la altura del texto pasa a ser horizontal.
+    assert!(in_range(span.x, 0.44, 0.56), "{span:?}");
+    assert!(in_range(span.y, 0.28, 0.37), "{span:?}");
+}
+
+#[test]
+fn text_of_missing_page_is_out_of_range() {
+    let engine = require_engine!();
+    let dir = tempfile::tempdir().expect("tempdir");
+    assert!(matches!(
+        engine.text(&write_pdf(dir.path(), 1), 3),
+        Err(CoreError::PageOutOfRange { index: 3, count: 1 })
     ));
 }
