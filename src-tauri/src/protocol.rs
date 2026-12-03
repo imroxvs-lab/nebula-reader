@@ -14,6 +14,7 @@
 //! nunca rutas arbitrarias del disco.
 
 use std::borrow::Cow;
+use std::time::Instant;
 
 use nebula_core::cover::{cover_path, write_comic_cover, write_cover};
 use nebula_core::epub::path as epub_path;
@@ -83,11 +84,7 @@ pub fn handle<R: Runtime>(
                     .blocking(move |state| serve_epub(state, id, &href))
                     .await
             }
-            Some(Route::Pdf(id, index, width)) => {
-                state
-                    .blocking(move |state| serve_pdf(state, id, index, width))
-                    .await
-            }
+            Some(Route::Pdf(id, index, width)) => serve_pdf(&state, id, index, width).await,
             None => Err(CommandError::new(ErrorCode::NotFound, "ruta desconocida")),
         };
         let response = response.unwrap_or_else(|error| {
@@ -142,12 +139,38 @@ fn serve_page(state: &AppState, id: BookId, index: usize) -> CommandResult<HttpR
     Ok(image(page.image_type, page.bytes))
 }
 
-fn serve_pdf(state: &AppState, id: BookId, index: u32, width: u32) -> CommandResult<HttpResponse> {
-    let book = state.library_blocking(|lib| lib.get(id))?;
+/// Página de un PDF: PDFium la dibuja en su cola con prioridad y la
+/// codificación JPEG se hace aquí, en paralelo con el siguiente render.
+async fn serve_pdf(
+    state: &AppState,
+    id: BookId,
+    index: u32,
+    width: u32,
+) -> CommandResult<HttpResponse> {
+    let started = Instant::now();
+    let book = state.with_library(move |lib| lib.get(id)).await?;
     if book.format != BookFormat::Pdf {
         return Err(CommandError::new(ErrorCode::NotFound, "no es un PDF"));
     }
-    let page = state.pdf()?.render(&book.path, index, width)?;
+    let Some(raw) = state
+        .pdf_queue()?
+        .render(id, book.path, index, width)
+        .await?
+    else {
+        // El usuario ya pasó de esta página. Sin caché, por si vuelve a ella.
+        return Ok(text(StatusCode::SERVICE_UNAVAILABLE, "petición obsoleta"));
+    };
+    let rendered = started.elapsed();
+    let page = tauri::async_runtime::spawn_blocking(move || raw.to_jpeg()).await??;
+    tracing::debug!(
+        %id,
+        index,
+        width,
+        ?rendered,
+        total = ?started.elapsed(),
+        bytes = page.jpeg.len(),
+        "página PDF"
+    );
     Ok(image(ImageType::Jpeg, page.jpeg))
 }
 

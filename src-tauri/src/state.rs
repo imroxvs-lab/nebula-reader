@@ -9,6 +9,7 @@ use tokio::sync::Semaphore;
 
 use crate::documents::{DocumentCache, SharedDocument};
 use crate::error::{CommandError, CommandResult};
+use crate::pdf_queue::PdfQueue;
 
 /// Documentos abiertos que se mantienen en memoria.
 const OPEN_DOCUMENTS: usize = 3;
@@ -29,27 +30,40 @@ pub struct AppState {
     cover_permits: Arc<Semaphore>,
     /// Motor PDF; `None` si `pdfium.dll` no está disponible.
     pdf: Option<Arc<PdfEngine>>,
+    /// Cola de PDFium para la lectura (páginas y texto); `None` sin motor PDF.
+    pdf_queue: Option<Arc<PdfQueue>>,
 }
 
 impl AppState {
     /// Crea el estado con una biblioteca abierta y la carpeta de miniaturas.
     pub fn new(library: Library, thumbs_dir: PathBuf, pdf: Option<PdfEngine>) -> Self {
+        let pdf = pdf.map(Arc::new);
+        let pdf_queue = pdf.as_ref().and_then(|engine| {
+            PdfQueue::start(Arc::clone(engine))
+                .inspect_err(|error| {
+                    tracing::warn!(%error, "no se pudo crear el hilo de PDF; PDF deshabilitado");
+                })
+                .ok()
+                .map(Arc::new)
+        });
         Self {
             library: Arc::new(Mutex::new(library)),
             documents: Arc::new(DocumentCache::new(OPEN_DOCUMENTS)),
             thumbs_dir: Arc::new(thumbs_dir),
             cover_permits: Arc::new(Semaphore::new(PARALLEL_COVERS)),
-            pdf: pdf.map(Arc::new),
+            pdf,
+            pdf_queue,
         }
     }
 
     /// Motor PDF, o un error comprensible si no está disponible.
     pub fn pdf(&self) -> CommandResult<&PdfEngine> {
-        self.pdf.as_deref().ok_or_else(|| {
-            CommandError::unsupported(
-                "No se encontró el motor de PDF (pdfium.dll). Reinstala Nebula Reader para leer PDF.",
-            )
-        })
+        self.pdf.as_deref().ok_or_else(no_pdf_engine)
+    }
+
+    /// Cola de PDFium para la lectura, o un error comprensible si no hay motor.
+    pub fn pdf_queue(&self) -> CommandResult<&PdfQueue> {
+        self.pdf_queue.as_deref().ok_or_else(no_pdf_engine)
     }
 
     /// Carpeta de la caché de miniaturas.
@@ -109,4 +123,10 @@ impl AppState {
             .get_or_open(id, || OpenDocument::open(&book.path, book.format))?;
         Ok((book, document))
     }
+}
+
+fn no_pdf_engine() -> CommandError {
+    CommandError::unsupported(
+        "No se encontró el motor de PDF (pdfium.dll). Reinstala Nebula Reader para leer PDF.",
+    )
 }

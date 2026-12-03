@@ -7,6 +7,7 @@ mod documents;
 mod error;
 mod files;
 mod organize;
+mod pdf_queue;
 mod protocol;
 mod settings;
 mod state;
@@ -68,6 +69,8 @@ pub fn run() -> tauri::Result<()> {
             commands::library_continue_reading,
             commands::book_open,
             commands::book_close,
+            commands::pdf_focus,
+            commands::pdf_page_text,
             commands::book_options_set,
             files::startup_files,
             files::book_for_path,

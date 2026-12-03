@@ -6,6 +6,7 @@
 use std::path::PathBuf;
 
 use nebula_core::cover::cover_path;
+use nebula_core::pdf::PageText;
 use nebula_core::{
     Book, BookFormat, BookId, ImportReport, LibraryQuery, LibraryStats, Locator, OpenDocument,
     ReadingProgress, SpineItem, Timestamp, TocEntry, metadata, scan_paths,
@@ -13,7 +14,7 @@ use nebula_core::{
 use serde::Serialize;
 use tauri::State;
 
-use crate::error::{CommandError, CommandResult};
+use crate::error::{CommandError, CommandResult, ErrorCode};
 use crate::state::AppState;
 
 /// Longitud máxima del texto de búsqueda.
@@ -160,7 +161,7 @@ pub async fn book_open(state: State<'_, AppState>, id: BookId) -> CommandResult<
             }
             if !exists {
                 return Err(CommandError::new(
-                    crate::error::ErrorCode::Io,
+                    ErrorCode::Io,
                     "No se encuentra el archivo. ¿Se ha movido, borrado o está en un disco desconectado? \
                      Usa «Localizar archivo…» para indicar dónde está.",
                 ));
@@ -248,6 +249,33 @@ pub async fn book_close(state: State<'_, AppState>, id: BookId) -> CommandResult
     state
         .blocking(move |state| state.documents().remove(id))
         .await
+}
+
+/// Indica qué página de un PDF está mirando el usuario, para que PDFium
+/// atienda primero las páginas cercanas y descarte las que ya pasó.
+#[tauri::command]
+pub async fn pdf_focus(state: State<'_, AppState>, id: BookId, page: u32) -> CommandResult<()> {
+    state.pdf_queue()?.focus(id, page);
+    Ok(())
+}
+
+/// Texto de una página de un PDF con la posición de cada fragmento, para
+/// poder seleccionarlo sobre la imagen.
+#[tauri::command]
+pub async fn pdf_page_text(
+    state: State<'_, AppState>,
+    id: BookId,
+    page: u32,
+) -> CommandResult<PageText> {
+    let book = state.with_library(move |lib| lib.get(id)).await?;
+    if book.format != BookFormat::Pdf {
+        return Err(CommandError::invalid_input("el libro no es un PDF"));
+    }
+    state
+        .pdf_queue()?
+        .text(id, book.path, page)
+        .await?
+        .ok_or_else(|| CommandError::new(ErrorCode::NotFound, "petición obsoleta"))
 }
 
 /// Guarda la posición de lectura.
