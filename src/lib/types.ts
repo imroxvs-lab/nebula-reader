@@ -103,6 +103,19 @@ export interface OpenedBook {
   readerOptions: string | null;
 }
 
+/** Texto de una página de PDF. Coordenadas en fracciones (0–1) de la página, origen arriba a la izquierda. */
+export interface PageText {
+  spans: TextSpan[];
+}
+
+export interface TextSpan {
+  text: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
 export type PageLayout = "single" | "double" | "webtoon";
 export type ReadingDirection = "ltr" | "rtl";
 

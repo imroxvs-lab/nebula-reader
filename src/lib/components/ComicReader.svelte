@@ -7,8 +7,18 @@
   import { prefs } from "#lib/stores/prefs.svelte.ts";
   import { nav } from "#lib/stores/nav.svelte.ts";
   import { toasts } from "#lib/stores/toasts.svelte.ts";
-  import type { Book, Bookmark, FitMode, OpenedBook, PageLayout, ReaderOptions, ReadingDirection } from "#lib/types.ts";
+  import type {
+    Book,
+    Bookmark,
+    FitMode,
+    OpenedBook,
+    PageLayout,
+    PageText,
+    ReaderOptions,
+    ReadingDirection,
+  } from "#lib/types.ts";
   import BookmarksPanel from "./BookmarksPanel.svelte";
+  import PdfTextLayer from "./PdfTextLayer.svelte";
 
   let { book }: { book: Book } = $props();
 
@@ -26,6 +36,21 @@
   const PDF_BASE_WIDTH = 794;
   /** Escalón de resolución de render de PDF, en píxeles físicos. */
   const RENDER_STEP = 256;
+  /**
+   * Ancho de la vista previa de una página PDF, en píxeles físicos. Fijo para
+   * que la URL sea siempre la misma y la caché del navegador la reutilice.
+   */
+  const PDF_PREVIEW_WIDTH = 384;
+  /** Tiempo quieto sobre la barra de páginas tras el cual se pide la página nítida. */
+  const SCRUB_SETTLE_MS = 150;
+  /** Textos de página PDF que se conservan (los más lejanos se descartan). */
+  const TEXT_CACHE_PAGES = 40;
+  /**
+   * URL nítidas recientes que se dan por estar en la caché de WebView2. Es un
+   * límite prudente: medido, WebView2 sirve sin pedirlas las páginas recién
+   * vistas, pero olvida las de cientos de páginas atrás.
+   */
+  const READY_URLS_LIMIT = 32;
   /** Proporción alto/ancho supuesta de una página de cómic aún no cargada. */
   const COMIC_RATIO = 1.5;
   /** Ancho máximo de la columna en modo vertical (webtoon), antes del zoom. */
@@ -64,6 +89,20 @@
   /** Estado de carga de las imágenes mostradas. */
   let loaded = $state<Record<string, boolean>>({});
   let failed = $state<Record<number, boolean>>({});
+  /** Páginas cuya vista previa (PDF) ya se ha mostrado. */
+  let previewLoaded = $state<Record<number, boolean>>({});
+  /**
+   * URL nítidas descargadas hace poco (precarga o vista anterior): están en la
+   * caché del navegador y aparecen al instante, así que no necesitan vista
+   * previa. Orden de inserción = antigüedad. No es reactivo: solo se consulta
+   * al cambiar de página.
+   */
+  const readyUrls = new Set<string>();
+  /** Arrastrando la barra de páginas de un PDF: solo se muestran vistas previas. */
+  let scrubbing = $state(false);
+  /** Texto de las páginas PDF (`null`: sin texto seleccionable). */
+  let texts = $state<Record<number, PageText | null>>({});
+  const textRequested = new Set<number>();
 
   const pageCount = $derived(opened?.pageCount ?? 0);
   const isPdf = $derived(opened?.content.type === "pdf");
@@ -145,6 +184,20 @@
   function urlFor(page: number, displayWidth: number): string {
     if (!opened) return "";
     return isPdf ? pdfUrl(opened.book, page, renderWidthFor(displayWidth)) : pageUrl(opened.book, page);
+  }
+
+  function previewUrlFor(page: number): string {
+    return opened ? pdfUrl(opened.book, page, PDF_PREVIEW_WIDTH) : "";
+  }
+
+  /** Recuerda una URL como la más reciente y olvida la más antigua si sobran. */
+  function markReady(url: string) {
+    readyUrls.delete(url);
+    readyUrls.add(url);
+    if (readyUrls.size > READY_URLS_LIMIT) {
+      const oldest = readyUrls.values().next().value;
+      if (oldest !== undefined) readyUrls.delete(oldest);
+    }
   }
 
   function rememberSize(page: number, image: HTMLImageElement) {
@@ -273,7 +326,7 @@
 
   let preloaded: HTMLImageElement[] = [];
   $effect(() => {
-    if (!opened || layout === "webtoon") return;
+    if (!opened || layout === "webtoon" || scrubbing) return;
     const first = visiblePages[0];
     const last = visiblePages[visiblePages.length - 1];
     const width = displaySizes[0]?.width ?? 0;
@@ -286,8 +339,12 @@
       image.decoding = "async";
       const target = page;
       // Conocer antes las dimensiones permite agrupar bien los pliegos.
-      image.onload = () => untrack(() => rememberSize(target, image));
-      image.src = urlFor(page, width);
+      const url = urlFor(page, width);
+      image.onload = () => {
+        markReady(url);
+        untrack(() => rememberSize(target, image));
+      };
+      image.src = url;
       images.push(image);
     }
     preloaded = images;
@@ -298,6 +355,73 @@
       }
     };
   });
+
+  // ---------- PDF: prioridad de render y texto ----------
+
+  // PDFium atiende primero las páginas cercanas a esta y descarta las que se dejaron atrás.
+  $effect(() => {
+    if (!opened || !isPdf) return;
+    void api.pdfFocus(opened.book.id, index).catch(() => {});
+  });
+
+  // Una página que falló (o cuya petición se descartó) se reintenta al volver a ella.
+  $effect(() => {
+    for (const page of visiblePages) if (untrack(() => failed[page])) failed[page] = false;
+  });
+
+  $effect(() => {
+    if (!opened || !isPdf || layout === "webtoon" || scrubbing) return;
+    const id = opened.book.id;
+    for (const page of visiblePages) {
+      if (textRequested.has(page)) continue;
+      textRequested.add(page);
+      api
+        .pdfPageText(id, page)
+        .then((text) => {
+          texts[page] = text.spans.length > 0 ? text : null;
+          pruneTexts();
+        })
+        // Petición descartada o PDF sin texto legible: se reintentará al volver.
+        .catch(() => textRequested.delete(page));
+    }
+  });
+
+  function pruneTexts() {
+    const pages = Object.keys(texts).map(Number);
+    if (pages.length <= TEXT_CACHE_PAGES) return;
+    for (const page of pages) {
+      if (Math.abs(page - index) > TEXT_CACHE_PAGES / 2) {
+        delete texts[page];
+        textRequested.delete(page);
+      }
+    }
+  }
+
+  // ---------- Barra de páginas ----------
+
+  let sliderHeld = false;
+  let scrubTimer: ReturnType<typeof setTimeout> | undefined;
+
+  /**
+   * Al arrastrar la barra no se pide cada página intermedia a resolución
+   * completa: solo su vista previa. La nítida llega al soltar o al detenerse.
+   */
+  function onSliderInput(event: Event) {
+    goTo(Number((event.currentTarget as HTMLInputElement).value));
+    if (!isPdf || layout === "webtoon" || !sliderHeld) return;
+    scrubbing = true;
+    clearTimeout(scrubTimer);
+    scrubTimer = setTimeout(() => (scrubbing = false), SCRUB_SETTLE_MS);
+  }
+
+  function endScrub() {
+    if (!sliderHeld && !scrubbing) return;
+    sliderHeld = false;
+    clearTimeout(scrubTimer);
+    scrubbing = false;
+  }
+
+  $effect(() => () => clearTimeout(scrubTimer));
 
   // ---------- Navegación ----------
 
@@ -499,6 +623,9 @@
 
   function onViewerClick(event: MouseEvent) {
     if (!viewer) return;
+    // Terminar de seleccionar texto no debe pasar de página.
+    const selection = window.getSelection();
+    if (selection && !selection.isCollapsed && viewer.contains(selection.anchorNode)) return;
     const rect = viewer.getBoundingClientRect();
     const x = (event.clientX - rect.left) / rect.width;
     if (layout !== "webtoon" && x < 0.3) towardsLeft();
@@ -533,14 +660,17 @@
   const loading = $derived(
     layout !== "webtoon" &&
       opened !== null &&
-      visiblePages.some((page) => !loaded[`${page}:${urlFor(page, displaySizes[0]?.width ?? 0)}`] && !failed[page]),
+      visiblePages.some(
+        (page) =>
+          !loaded[`${page}:${urlFor(page, displaySizes[0]?.width ?? 0)}`] && !failed[page] && !previewLoaded[page],
+      ),
   );
   const pageLabel = $derived(
     visiblePages.length > 1 ? `Páginas ${visiblePages[0] + 1}–${visiblePages[1] + 1} de ${pageCount}` : `Página ${index + 1} de ${pageCount}`,
   );
 </script>
 
-<svelte:window onkeydown={onKeydown} />
+<svelte:window onkeydown={onKeydown} onpointerup={endScrub} onpointercancel={endScrub} />
 
 <div
   class="reader"
@@ -689,21 +819,48 @@
       <div class="spread">
         {#each physical as { page, size } (page)}
           {@const url = urlFor(page, size?.width ?? 0)}
-          <img
+          {@const sharpLoaded = loaded[`${page}:${url}`] === true}
+          {@const showPreview = isPdf && !sharpLoaded && (scrubbing || !readyUrls.has(url))}
+          {@const text = isPdf && sharpLoaded && !scrubbing ? texts[page] : null}
+          <div
             class="page"
             class:sized={size !== undefined && (sizes[page] !== undefined || isPdf)}
-            src={url}
-            alt="Página {page + 1} de {pageCount}"
-            draggable="false"
             style:width={size ? `${size.width}px` : null}
             style:height={size ? `${size.height}px` : null}
-            onload={(e) => {
-              rememberSize(page, e.currentTarget as HTMLImageElement);
-              loaded[`${page}:${url}`] = true;
-              failed[page] = false;
-            }}
-            onerror={() => (failed[page] = true)}
-          />
+          >
+            {#if showPreview}
+              <!-- Vista previa de baja resolución mientras llega la nítida. -->
+              <img
+                class="layer"
+                src={previewUrlFor(page)}
+                alt=""
+                aria-hidden="true"
+                draggable="false"
+                onload={(e) => {
+                  rememberSize(page, e.currentTarget as HTMLImageElement);
+                  previewLoaded[page] = true;
+                }}
+              />
+            {/if}
+            {#if !scrubbing}
+              <img
+                class="layer"
+                src={url}
+                alt="Página {page + 1} de {pageCount}"
+                draggable="false"
+                onload={(e) => {
+                  rememberSize(page, e.currentTarget as HTMLImageElement);
+                  markReady(url);
+                  loaded[`${page}:${url}`] = true;
+                  failed[page] = false;
+                }}
+                onerror={() => (failed[page] = true)}
+              />
+            {/if}
+            {#if text && size}
+              <PdfTextLayer spans={text.spans} width={size.width} height={size.height} />
+            {/if}
+          </div>
         {/each}
       </div>
       {#if visiblePages.some((page) => failed[page])}
@@ -735,7 +892,9 @@
         max={pageCount - 1}
         value={index}
         dir={rtl ? "rtl" : "ltr"}
-        oninput={(e) => goTo(Number((e.currentTarget as HTMLInputElement).value))}
+        onpointerdown={() => (sliderHeld = true)}
+        oninput={onSliderInput}
+        onchange={endScrub}
         aria-label="Página"
         style:--progress="{pageCount > 1 ? (index / (pageCount - 1)) * 100 : 100}%"
       />
@@ -940,12 +1099,23 @@
   }
 
   .page {
+    position: relative;
     display: block;
     max-width: none;
     user-select: none;
     box-shadow: 0 0 24px rgba(0, 0, 0, 0.5);
     /* Hasta conocer su tamaño real no se muestra, para evitar un salto. */
     visibility: hidden;
+  }
+
+  /* Vista previa y página nítida superpuestas: la nítida tapa a la previa. */
+  .layer {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+    user-select: none;
   }
 
   .page.sized {
