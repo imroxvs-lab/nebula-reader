@@ -150,7 +150,7 @@ Flujo de trabajo **por fases** (vigente desde la tarea 1.4):
 - [x] Métricas finales comparadas con la línea base
 - [x] Tag `v1.0.0`
 
-## Fase 8 — Navegación instantánea en PDF y selección de texto (v1.1.0) — en revisión
+## Fase 8 — Navegación instantánea en PDF y selección de texto (v1.1.0) ✅
 
 Problema: en un PDF largo, saltar de la página 1 a la 300 (barra de páginas, Fin, marcador) se queda cargando antes de mostrarla.
 Objetivo: que el salto se perciba como instantáneo y poder seleccionar el texto de los PDF.
@@ -186,8 +186,8 @@ Causas:
 - [x] Arrastrar la barra de la página 0 a la 304: solo vistas previas durante el arrastre, sin cola al soltar
 - [x] Selección de texto alineada con la página y copia al portapapeles (acentos incluidos)
 - [ ] RAM en lectura con `scripts/measure.ps1` (no medida: ver registro)
-- [ ] Revisión del usuario: fluidez, nitidez con calidad 85 y selección de texto
-- [ ] Tag `v1.1.0`
+- [x] Revisión del usuario: fluidez, nitidez con calidad 85 y selección de texto
+- [x] Tag `v1.1.0`
 
 ---
 
@@ -380,3 +380,4 @@ Causas:
     - en la primera prueba automática de selección, el inicio quedó dos líneas por debajo del punto pulsado. El final y la alineación eran correctos. No se pudo repetir por la interferencia anterior: hay que comprobarlo a mano;
     - sin búsqueda de texto dentro del PDF (la capa de texto la hace posible en el futuro);
     - la barra de los cómics (CBZ/CBR/CB7) sigue pidiendo cada página intermedia al arrastrar.
+- Fase 8 aprobada por el usuario; versión 1.1.0 y tag `v1.1.0` publicados.
