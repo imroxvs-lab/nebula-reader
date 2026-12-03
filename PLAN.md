@@ -150,6 +150,45 @@ Flujo de trabajo **por fases** (vigente desde la tarea 1.4):
 - [x] Métricas finales comparadas con la línea base
 - [x] Tag `v1.0.0`
 
+## Fase 8 — Navegación instantánea en PDF y selección de texto (v1.1.0) — en revisión
+
+Problema: en un PDF largo, saltar de la página 1 a la 300 (barra de páginas, Fin, marcador) se queda cargando antes de mostrarla.
+Objetivo: que el salto se perciba como instantáneo y poder seleccionar el texto de los PDF.
+
+### Diagnóstico (medido el 2026-12-03, release, PDF reales de 757 y 724 páginas, ancho 1536 px)
+| Paso por página | Tiempo |
+|---|---|
+| Reabrir el archivo (`load_pdf_from_file`) | 1–5 ms (no es el problema) |
+| Render PDFium | 10–90 ms (según página y caché del disco) |
+| `as_image().to_rgb8()` | ~5 ms |
+| **JPEG con `image` (q90)** | **70–120 ms**, 250–670 KB |
+| JPEG con `jpeg-encoder` 0.7 (`simd`, q85) | 34–40 ms |
+| Vista previa a 384 px (render + JPEG) | 12–30 ms (el render de PDFium apenas baja con la resolución) |
+
+Causas:
+1. **La codificación JPEG es el 60–80 % del coste** de cada página.
+2. **La barra de páginas navega en cada `oninput`**: arrastrar de 1 a 300 cambia `index` decenas de veces. Cada valor pide su página y 3 precargas, nadie cancela esas peticiones en Rust y PDFium está serializado (feature `thread_safe`). La página final espera detrás de toda la cola.
+3. **Sin prioridades**: incluso en un salto único (Fin, marcador), la página visible compite por PDFium con sus 3 precargas.
+4. **Nada que mostrar mientras tanto**: se ve el spinner hasta tener la página a resolución completa.
+
+### Tareas
+- [x] 8.1 Medición reproducible: ejemplo `bench_pdf` (render, JPEG, vista previa y texto por página) y tiempos de cada página en `serve_pdf` con `tracing` a nivel `debug`
+- [x] 8.2 Codificador rápido: `jpeg-encoder` (con `simd`) sobre los bytes BGRA del bitmap de PDFium, calidad 85
+- [x] 8.3 Barra de páginas sin avalancha: al arrastrar solo se piden vistas previas; la página nítida llega al soltar o tras 150 ms sin movimiento
+- [x] 8.4 Cola de PDFium con prioridad en un hilo propio, con descarte de las peticiones obsoletas; el JPEG se codifica fuera de la cola, en paralelo
+- [x] 8.5 Vista previa progresiva (384 px) mientras llega la página nítida, en saltos y al arrastrar la barra
+- [x] 8.6 Caché de páginas renderizadas: **no hace falta**, WebView2 ya reutiliza las páginas recientes (ver registro)
+- [x] 8.7 Selección de texto: capa de texto transparente sobre cada página PDF (comando `pdf_page_text`), para seleccionar y copiar
+
+### Validación
+- [x] Checks automáticos en verde (incluidos los tests de PDF con PDFium real)
+- [x] Salto a una página lejana (Fin, Inicio, barra): vista previa en < 50 ms y página nítida en < 150 ms, medido en el servidor con el PDF real de 757 páginas
+- [x] Arrastrar la barra de la página 0 a la 304: solo vistas previas durante el arrastre, sin cola al soltar
+- [x] Selección de texto alineada con la página y copia al portapapeles (acentos incluidos)
+- [ ] RAM en lectura con `scripts/measure.ps1` (no medida: ver registro)
+- [ ] Revisión del usuario: fluidez, nitidez con calidad 85 y selección de texto
+- [ ] Tag `v1.1.0`
+
 ---
 
 ## Métricas de rendimiento
@@ -314,3 +353,30 @@ Flujo de trabajo **por fases** (vigente desde la tarea 1.4):
     - **LRU de documentos (3), precarga y resolución de render de PDF**: se mantienen; las mediciones de las fases 2–5 no mostraron crecimiento de memoria.
   - **Pendiente**: 7.5 (actualizaciones automáticas, opcional) a la espera de decisión.
 - Fase 7 aprobada por el usuario; versión 1.0.0 y tag `v1.0.0` publicados. Primera versión completa. La 7.5 (actualizaciones automáticas) queda pendiente para más adelante.
+- Fase 8 (8.1–8.7):
+  - **Medición**: `cargo run --release -p nebula-core --features pdf --example bench_pdf -- <pdfium.dll> <archivo.pdf> [ancho] [páginas…]`. Con dos PDF reales de 757 y 724 páginas a 1536 px: render 16–30 ms, JPEG 54–60 ms con calidad 90 y ≈40 ms con 85, texto 2–27 ms. En la app, cada página PDF registra su tiempo a nivel `debug` (`página PDF … rendered=… total=…`).
+  - **Codificador** (`RawPage::to_jpeg`): `jpeg-encoder` 0.7.1 con `simd` (AVX2, detectado en ejecución). Se codifican directamente los bytes BGRA de PDFium y se quita el relleno de fila si lo hubiera. **Calidad 85**: con 90 el crate no submuestrea el color y tarda ≈56 ms; con 85 tarda ≈40 ms, pesa un 20 % menos y el texto se ve igual al compararlo ampliado. El codificador de `image` se mantiene para las portadas.
+  - **Cola de PDFium** (`src-tauri/src/pdf_queue.rs`): un hilo `pdfium` recibe los trabajos por canal y elige siempre el más útil: primero los renders, por cercanía a la página que mira el usuario; a igual distancia, el más estrecho (la vista previa antes que la nítida) y luego el más reciente; el texto, al final. La interfaz comunica la página actual con `pdf_focus`. Los trabajos pedidos **antes** del último cambio de página que quedan a más de 8 páginas se descartan sin renderizar (respuesta 503 sin caché). La condición «antes» evita descartar por error la página nueva si su petición llega antes que el aviso. El JPEG se codifica fuera de la cola, en paralelo con el render siguiente. La política está separada del hilo (`Scheduler`) y tiene tests.
+  - **Desviación del plan**: las portadas siguen llamando a PDFium directamente, fuera de la cola. Solo se generan al recorrer la biblioteca, no durante la lectura, y meterlas en la cola obligaría a reestructurar su semáforo.
+  - **Interfaz** (`ComicReader`):
+    - mientras llega la página nítida se muestra la vista previa de 384 px (URL fija, cacheable) escalada debajo, salvo que la nítida se haya descargado hace poco (las 32 URL más recientes);
+    - al arrastrar la barra solo se piden vistas previas; la nítida se pide al soltar o tras 150 ms quieto, y no se precarga nada durante el arrastre;
+    - una página que falló o cuya petición se descartó se reintenta al volver a ella.
+  - **Medido en la app** (release, PDF de 757 páginas, página a 768 px por el tamaño de la ventana, servidor):
+    - Fin (1 → 757): vista previa en 34 ms y página nítida en 74 ms;
+    - arrastre de la barra de la página 0 a la 304 en ~1,2 s: una vista previa cada 15–25 ms siguiendo al cursor, las intermedias descartadas y, al soltar, la nítida (página 304) en 32 ms y sus precargas detrás (55–96 ms);
+    - Inicio con las páginas en caché: sin peticiones nuevas.
+  - **8.6, caché propia descartada**: WebView2 sirve sin pedirlas al protocolo las páginas vistas hace poco (0 → 1 → 0 no genera peticiones nuevas); solo vuelve a pedir las de cientos de páginas atrás. Una LRU en Rust añadiría memoria para un caso raro.
+  - **Selección de texto** (`PdfEngine::text`, comando `pdf_page_text`, `PdfTextLayer.svelte`):
+    - PDFium devuelve los fragmentos de texto por línea con su rectángulo; se convierten con la misma transformación que el render (`points_to_pixels`, rotación de página incluida, probado con `/Rotate 90`) a fracciones de la página;
+    - la interfaz los coloca en `<span>` transparentes y los estira a lo ancho con `scaleX` para que coincidan con el texto impreso (medición en bloque: una sola maquetación por página); entre líneas hay `<br>` para que el texto copiado conserve los saltos;
+    - límites: 8000 fragmentos y 200 000 caracteres por página;
+    - terminar una selección no pasa de página;
+    - solo en los modos de página (no en webtoon) y se piden con la prioridad más baja.
+  - **Licencias**: `jpeg-encoder` es `(MIT OR Apache-2.0) AND IJG`; `THIRD_PARTY_LICENSES.md` incluye el reconocimiento al Independent JPEG Group y el texto de la licencia IJG.
+  - **Pruebas con la app**: se añadió a la biblioteca real un fixture `Pesado_757.pdf` (copia de un PDF real en `%TEMP%\nebula-fixtures\Libros`), como en fases anteriores.
+  - **Pendiente o limitado**:
+    - RAM no medida con `scripts/measure.ps1`: la prueba automática de la interfaz se interrumpió porque el escritorio estaba en uso a la vez (la ventana cambió de sitio). Los cambios no añaden cachés: la memoria nueva es la cola (unas decenas de trabajos) y el texto de hasta 40 páginas;
+    - en la primera prueba automática de selección, el inicio quedó dos líneas por debajo del punto pulsado. El final y la alineación eran correctos. No se pudo repetir por la interferencia anterior: hay que comprobarlo a mano;
+    - sin búsqueda de texto dentro del PDF (la capa de texto la hace posible en el futuro);
+    - la barra de los cómics (CBZ/CBR/CB7) sigue pidiendo cada página intermedia al arrastrar.
