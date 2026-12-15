@@ -23,17 +23,19 @@ class PrefsStore {
   defaultDirection = $state<ReadingDirection>("ltr");
   folders = $state<string[]>([]);
   rescanOnStart = $state(false);
+  recentHidden = $state(false);
   loaded = $state(false);
 
   async load(): Promise<void> {
     const get = (key: string) => api.getSetting(key).catch(() => null);
-    const [accent, fit, layout, direction, folders, rescan] = await Promise.all([
+    const [accent, fit, layout, direction, folders, rescan, recentHidden] = await Promise.all([
       get("accent"),
       get("readerFit"),
       get("defaultLayout"),
       get("defaultDirection"),
       get("libraryFolders"),
       get("rescanOnStart"),
+      get("recentHidden"),
     ]);
     this.accent = oneOf(accent, ACCENTS.map((a) => a.value), "violet");
     this.defaultFit = oneOf(fit, ["page", "width", "original"] as const, "page");
@@ -46,6 +48,7 @@ class PrefsStore {
       this.folders = [];
     }
     this.rescanOnStart = rescan === "true";
+    this.recentHidden = recentHidden === "true";
     this.applyAccent();
     this.loaded = true;
   }
@@ -58,6 +61,11 @@ class PrefsStore {
     this.accent = accent;
     this.applyAccent();
     await this.set("accent", accent);
+  }
+
+  async setRecentHidden(hidden: boolean): Promise<void> {
+    this.recentHidden = hidden;
+    await this.set("recentHidden", String(hidden));
   }
 
   async setFolders(folders: string[]): Promise<void> {

@@ -417,11 +417,89 @@
   function endScrub() {
     if (!sliderHeld && !scrubbing) return;
     sliderHeld = false;
+    if (!overTrack) hidePeek();
     clearTimeout(scrubTimer);
     scrubbing = false;
   }
 
-  $effect(() => () => clearTimeout(scrubTimer));
+  // ---------- Vista previa sobre la barra de páginas ----------
+
+  /** Mínimo entre cambios de imagen de la vista previa: evita pedir cada página al arrastrar rápido. */
+  const PEEK_INTERVAL_MS = 60;
+  /** Diámetro del tirador de la barra (debe coincidir con el CSS). */
+  const SLIDER_THUMB = 16;
+
+  let track: HTMLDivElement | undefined = $state();
+  /** Página señalada por el puntero y posición horizontal del tirador, en px. */
+  let peek = $state<{ page: number; x: number } | null>(null);
+  /** Imagen de la vista previa; va por detrás de `peek` por la limitación de ritmo. */
+  let peekSrcs = $state<string[]>([]);
+  let overTrack = false;
+  let peekTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastPeekCommit = 0;
+
+  /** Ratio alto/ancho de la miniatura: el de la página si se conoce. */
+  /** Páginas de la vista previa, en orden físico: en doble página, el pliego entero. */
+  const peekPages = $derived.by(() => {
+    if (!peek) return [];
+    const page = peek.page;
+    const group = layout === "double" ? (spreads.find((spread) => spread.includes(page)) ?? [page]) : [page];
+    return rtl ? [...group].reverse() : group;
+  });
+
+  const peekLabel = $derived.by(() => {
+    if (peekPages.length === 0) return "";
+    const first = Math.min(...peekPages) + 1;
+    const last = Math.max(...peekPages) + 1;
+    return first === last ? `${first}` : `${first}–${last}`;
+  });
+
+  const peekRatio = $derived.by(() => {
+    const size = peekPages.length > 0 ? sizes[peekPages[0]] : undefined;
+    const ratio = size ? size.height / size.width : fallbackRatio;
+    return Math.min(Math.max(ratio, 0.5), 2);
+  });
+
+  function peekUrlFor(page: number): string {
+    if (!opened) return "";
+    // Misma URL que la vista previa de la página: la caché del navegador la reutiliza.
+    return isPdf ? pdfUrl(opened.book, page, PDF_PREVIEW_WIDTH) : pageUrl(opened.book, page);
+  }
+
+  function commitPeek() {
+    lastPeekCommit = performance.now();
+    if (peek) peekSrcs = peekPages.map(peekUrlFor);
+  }
+
+  function onTrackMove(event: PointerEvent) {
+    if (!track || pageCount === 0) return;
+    const rect = track.getBoundingClientRect();
+    const usable = Math.max(1, rect.width - SLIDER_THUMB);
+    const raw = Math.min(1, Math.max(0, (event.clientX - rect.left - SLIDER_THUMB / 2) / usable));
+    const page = Math.round((rtl ? 1 - raw : raw) * (pageCount - 1));
+    const x = SLIDER_THUMB / 2 + raw * usable;
+    const changed = peek?.page !== page;
+    peek = { page, x };
+    if (!changed) return;
+    clearTimeout(peekTimer);
+    peekTimer = setTimeout(commitPeek, Math.max(0, lastPeekCommit + PEEK_INTERVAL_MS - performance.now()));
+  }
+
+  function hidePeek() {
+    clearTimeout(peekTimer);
+    peek = null;
+    peekSrcs = [];
+  }
+
+  function onTrackLeave() {
+    overTrack = false;
+    if (!sliderHeld) hidePeek();
+  }
+
+  $effect(() => () => {
+    clearTimeout(scrubTimer);
+    clearTimeout(peekTimer);
+  });
 
   // ---------- Navegación ----------
 
@@ -886,18 +964,41 @@
       <button class="tool" onclick={towardsLeft} aria-label={rtl ? "Página siguiente" : "Página anterior"}>
         <span class="icon" aria-hidden="true">&#xE76B;</span>
       </button>
-      <input
-        type="range"
-        min="0"
-        max={pageCount - 1}
-        value={index}
-        dir={rtl ? "rtl" : "ltr"}
-        onpointerdown={() => (sliderHeld = true)}
-        oninput={onSliderInput}
-        onchange={endScrub}
-        aria-label="Página"
-        style:--progress="{pageCount > 1 ? (index / (pageCount - 1)) * 100 : 100}%"
-      />
+      <div
+        class="track"
+        bind:this={track}
+        role="presentation"
+        onpointerenter={() => (overTrack = true)}
+        onpointermove={onTrackMove}
+        onpointerleave={onTrackLeave}
+      >
+        <input
+          type="range"
+          min="0"
+          max={pageCount - 1}
+          value={index}
+          dir={rtl ? "rtl" : "ltr"}
+          onpointerdown={() => (sliderHeld = true)}
+          oninput={onSliderInput}
+          onchange={endScrub}
+          aria-label="Página"
+          style:--progress="{pageCount > 1 ? (index / (pageCount - 1)) * 100 : 100}%"
+        />
+        {#if peek}
+          <div class="peek" style:left="{peek.x}px" style:width="{peekPages.length * 100 + 8}px" aria-hidden="true">
+            <div class="peek-images">
+              {#each peekPages as page, i (page)}
+                <div class="peek-image" style:aspect-ratio={1 / peekRatio}>
+                  {#if peekSrcs[i]}
+                    <img src={peekSrcs[i]} alt="" draggable="false" decoding="async" />
+                  {/if}
+                </div>
+              {/each}
+            </div>
+            <span class="peek-label">{peekLabel}</span>
+          </div>
+        {/if}
+      </div>
       <button class="tool" onclick={towardsRight} aria-label={rtl ? "Página anterior" : "Página siguiente"}>
         <span class="icon" aria-hidden="true">&#xE76C;</span>
       </button>
@@ -1149,6 +1250,58 @@
     border: 3px solid rgba(255, 255, 255, 0.15);
     border-top-color: var(--accent-dark, #b4a3ff);
     animation: spin 800ms linear infinite;
+  }
+
+  .track {
+    position: relative;
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    /* Zona de puntería más alta que los 4 px de la barra. */
+    align-self: stretch;
+    min-height: 24px;
+  }
+
+  .peek {
+    position: absolute;
+    bottom: calc(100% + 10px);
+    transform: translateX(-50%);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    padding: 4px;
+    border-radius: var(--radius-sm);
+    background: var(--reader-chrome);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
+    pointer-events: none;
+  }
+
+  .peek-images {
+    width: 100%;
+    display: flex;
+    gap: 2px;
+  }
+
+  .peek-image {
+    flex: 1;
+    min-width: 0;
+    background: rgba(255, 255, 255, 0.06);
+    overflow: hidden;
+  }
+
+  .peek-image img {
+    width: 100%;
+    height: 100%;
+    display: block;
+    object-fit: contain;
+  }
+
+  .peek-label {
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    color: rgba(255, 255, 255, 0.85);
   }
 
   .pager input[type="range"] {
