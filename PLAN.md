@@ -198,7 +198,7 @@ Causas:
 - [x] Revisión del usuario: fluidez, nitidez con calidad 85 y selección de texto
 - [x] Tag `v1.1.0`
 
-## Fase 9 — Índice en PDF y números de página en el índice EPUB
+## Fase 9 — Índice en PDF y números de página en el índice EPUB (v1.2.0) ✅
 
 Problema: los PDF no muestran índice aunque el archivo traiga marcadores (*outline*), y el índice de los EPUB solo lista las secciones, sin la página en la que empieza cada una.
 Objetivo: un índice navegable en los PDF y el número de página junto a cada sección en ambos formatos.
@@ -216,16 +216,17 @@ Objetivo: un índice navegable en los PDF y el número de página junto a cada s
 
 ### Validación
 - [x] Checks automáticos en verde (incluidos los tests de PDF con PDFium real)
-- [ ] PDF real con marcadores: índice anidado, números correctos y salto a la página al pulsar
-- [ ] PDF sin marcadores: botón «Índice» desactivado
-- [ ] EPUB real: números de página del índice coinciden con la página que muestra el pie al saltar
-- [ ] EPUB: al cambiar tamaño de letra, márgenes o el tamaño de la ventana, los números se recalculan
-- [ ] Libro EPUB grande: el cálculo no entorpece la lectura (tiempo hasta tener números)
-- [ ] EPUB: las dobles flechas saltan entre capítulos (entradas de primer nivel del índice, no subsecciones) y, en un libro sin índice, entre documentos
-- [ ] Índice: al abrirlo solo está desplegada la rama de la sección actual; plegar, desplegar, «Expandir todo» y «Contraer todo» funcionan
-- [ ] Índice lateral: no tapa la página, sigue abierto al navegar, solo lo cierra su botón y cada documento empieza con él cerrado; un clic en una sección navega y el doble clic la despliega o la agrupa
-- [ ] Desplegable «Fuente» legible en los temas Papel, Sepia y Oscuro
-- [ ] Revisión del usuario
+- [x] PDF real con marcadores: índice anidado, números correctos y salto a la página al pulsar
+- [x] PDF sin marcadores: botón «Índice» desactivado
+- [x] EPUB real: números de página del índice coinciden con la página que muestra el pie al saltar
+- [x] EPUB: al cambiar tamaño de letra, márgenes o el tamaño de la ventana, los números se recalculan
+- [x] Libro EPUB grande: el cálculo no entorpece la lectura (tiempo hasta tener números)
+- [x] EPUB: las dobles flechas saltan entre capítulos (entradas de primer nivel del índice, no subsecciones) y, en un libro sin índice, entre documentos
+- [x] Índice: al abrirlo solo está desplegada la rama de la sección actual; plegar, desplegar, «Expandir todo» y «Contraer todo» funcionan
+- [x] Índice lateral: no tapa la página, sigue abierto al navegar, solo lo cierra su botón y cada documento empieza con él cerrado; un clic en una sección navega y el doble clic la despliega o la agrupa
+- [x] Desplegable «Fuente» legible en los temas Papel, Sepia y Oscuro
+- [x] Revisión del usuario
+- [x] Tag `v1.2.0`
 
 ---
 
