@@ -49,6 +49,14 @@ fn run(
         info.page_count,
         start.elapsed()
     );
+    // Lo que hace `book_open`: una apertura con páginas, metadatos e índice.
+    let start = Instant::now();
+    let summary = engine.summary(pdf)?;
+    println!(
+        "resumen al abrir {:.1?} (índice de {} entradas)",
+        start.elapsed(),
+        summary.outline.len()
+    );
     let last = info.page_count - 1;
     let pages = if pages.is_empty() {
         let mut pages = vec![0, 150, 300, last];

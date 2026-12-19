@@ -54,12 +54,40 @@ fn write_pdf(dir: &Path, pages: u32) -> PathBuf {
 /// PDF A4 con el número de página en Helvetica 72 en (200, 400) y la rotación
 /// de página indicada (`/Rotate`).
 fn write_rotated_pdf(dir: &Path, pages: u32, rotate: u32) -> PathBuf {
+    write_full_pdf(dir, pages, rotate, Vec::new())
+}
+
+/// Identificador del objeto de la página `index` (desde 0) en los PDF de prueba.
+fn page_object(index: u32) -> u32 {
+    5 + index * 2
+}
+
+/// Identificador del primer objeto añadido tras las páginas.
+fn first_extra_object(pages: u32) -> u32 {
+    5 + pages * 2
+}
+
+/// PDF con `outline` como objetos extra a partir de [`first_extra_object`]:
+/// el primero es el diccionario `/Outlines`.
+fn write_outlined_pdf(dir: &Path, pages: u32, outline: Vec<String>) -> PathBuf {
+    write_full_pdf(dir, pages, 0, outline)
+}
+
+fn write_full_pdf(dir: &Path, pages: u32, rotate: u32, extra: Vec<String>) -> PathBuf {
+    let catalog = if extra.is_empty() {
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned()
+    } else {
+        format!(
+            "<< /Type /Catalog /Pages 2 0 R /Outlines {} 0 R >>",
+            first_extra_object(pages)
+        )
+    };
     let mut objects = vec![
-        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        catalog,
         format!(
             "<< /Type /Pages /Kids [{}] /Count {pages} >>",
             (0..pages)
-                .map(|i| format!("{} 0 R ", 5 + i * 2))
+                .map(|i| format!("{} 0 R ", page_object(i)))
                 .collect::<String>()
         ),
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
@@ -77,6 +105,7 @@ fn write_rotated_pdf(dir: &Path, pages: u32, rotate: u32) -> PathBuf {
             stream.len() + 1
         ));
     }
+    objects.extend(extra);
     let mut out = b"%PDF-1.4\n".to_vec();
     let mut offsets = Vec::new();
     for (i, body) in objects.iter().enumerate() {
@@ -229,4 +258,100 @@ fn text_of_missing_page_is_out_of_range() {
         engine.text(&write_pdf(dir.path(), 1), 3),
         Err(CoreError::PageOutOfRange { index: 3, count: 1 })
     ));
+}
+
+/// Índice de prueba: «Capitulo 1» (con un hijo que usa una acción GoTo), un
+/// marcador sin destino y «Capitulo 2» con espacios sobrantes. Si `cyclic`,
+/// el último hermano enlaza de nuevo con el primero.
+fn sample_outline(pages: u32, cyclic: bool) -> Vec<String> {
+    let root = first_extra_object(pages);
+    let (a, a1, b, c) = (root + 1, root + 2, root + 3, root + 4);
+    let next_of_c = if cyclic {
+        format!("/Next {a} 0 R")
+    } else {
+        String::new()
+    };
+    vec![
+        format!("<< /Type /Outlines /First {a} 0 R /Last {c} 0 R /Count 3 >>"),
+        format!(
+            "<< /Title (Capitulo 1) /Parent {root} 0 R /Next {b} 0 R /First {a1} 0 R \
+             /Last {a1} 0 R /Count 1 /Dest [{} 0 R /Fit] >>",
+            page_object(0)
+        ),
+        format!(
+            "<< /Title (Seccion 1.1) /Parent {a} 0 R \
+             /A << /S /GoTo /D [{} 0 R /XYZ 0 800 0] >> >>",
+            page_object(1)
+        ),
+        format!("<< /Title (Sin destino) /Parent {root} 0 R /Prev {a} 0 R /Next {c} 0 R >>"),
+        format!(
+            "<< /Title (  Capitulo   2 ) /Parent {root} 0 R /Prev {b} 0 R {next_of_c} \
+             /Dest [{} 0 R /Fit] >>",
+            page_object(2)
+        ),
+    ]
+}
+
+#[test]
+fn outline_is_flattened_with_pages_and_levels() {
+    let engine = require_engine!();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = write_outlined_pdf(dir.path(), 3, sample_outline(3, false));
+    let outline: Vec<_> = engine
+        .outline(&path)
+        .expect("índice")
+        .into_iter()
+        .map(|e| (e.title, e.page, e.level))
+        .collect();
+    assert_eq!(
+        outline,
+        [
+            ("Capitulo 1".to_owned(), Some(0), 0),
+            ("Seccion 1.1".to_owned(), Some(1), 1),
+            ("Sin destino".to_owned(), None, 0),
+            ("Capitulo 2".to_owned(), Some(2), 0),
+        ]
+    );
+}
+
+#[test]
+fn pdf_without_outline_has_an_empty_index() {
+    let engine = require_engine!();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outline = engine.outline(&write_pdf(dir.path(), 2)).expect("índice");
+    assert!(outline.is_empty(), "{outline:?}");
+}
+
+#[test]
+fn cyclic_outline_terminates_and_is_bounded() {
+    let engine = require_engine!();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = write_outlined_pdf(dir.path(), 3, sample_outline(3, true));
+    let outline = engine.outline(&path).expect("índice");
+    assert!(outline.len() <= nebula_core::pdf::MAX_OUTLINE_ENTRIES);
+    assert_eq!(
+        outline.first().map(|e| e.title.as_str()),
+        Some("Capitulo 1")
+    );
+}
+
+#[test]
+fn outline_of_missing_pdf_is_an_io_error() {
+    let engine = require_engine!();
+    let dir = tempfile::tempdir().expect("tempdir");
+    assert!(matches!(
+        engine.outline(&dir.path().join("no.pdf")),
+        Err(CoreError::Io { .. })
+    ));
+}
+
+#[test]
+fn summary_matches_the_separate_calls() {
+    let engine = require_engine!();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = write_outlined_pdf(dir.path(), 3, sample_outline(3, false));
+    let summary = engine.summary(&path).expect("resumen");
+    assert_eq!(summary.info, engine.info(&path).expect("info"));
+    assert_eq!(summary.metadata, engine.metadata(&path).expect("meta"));
+    assert_eq!(summary.outline, engine.outline(&path).expect("índice"));
 }

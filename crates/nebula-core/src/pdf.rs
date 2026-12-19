@@ -15,8 +15,8 @@
 use std::path::Path;
 
 use pdfium_render::prelude::{
-    PdfBitmapFormat, PdfDocument, PdfDocumentMetadataTagType, PdfPage, PdfPoints, PdfRenderConfig,
-    Pdfium, PdfiumError, PdfiumInternalError,
+    PdfBitmapFormat, PdfBookmark, PdfDocument, PdfDocumentMetadataTagType, PdfPage, PdfPageIndex,
+    PdfPoints, PdfRenderConfig, Pdfium, PdfiumError, PdfiumInternalError,
 };
 use serde::Serialize;
 
@@ -39,6 +39,16 @@ pub const MAX_TEXT_CHARS: usize = 200_000;
 /// Ancho virtual usado para convertir coordenadas de texto: con este ancho el
 /// redondeo a píxeles enteros de PDFium es despreciable.
 const TEXT_GRID: i32 = 10_000;
+/// Máximo de entradas del índice (marcadores) que se devuelven.
+pub const MAX_OUTLINE_ENTRIES: usize = 5_000;
+/// Profundidad máxima del índice que se conserva (como en EPUB).
+const MAX_OUTLINE_DEPTH: u32 = 8;
+/// Nodos del árbol de marcadores visitados como máximo. Un PDF dañado u
+/// hostil puede tener enlaces `/Next` o `/First` cíclicos: este tope (junto
+/// con el de profundidad) garantiza que el recorrido termina.
+const MAX_OUTLINE_NODES: usize = 20_000;
+/// Longitud máxima del título de un marcador, en caracteres.
+const MAX_OUTLINE_TITLE_CHARS: usize = 300;
 
 /// Motor PDF cargado. Es `Send + Sync` (feature `thread_safe` de
 /// `pdfium-render`, que serializa las llamadas a PDFium).
@@ -169,6 +179,20 @@ pub struct TextSpan {
     pub h: f32,
 }
 
+/// Entrada del índice (marcadores o *outline*) de un PDF, en orden de
+/// documento. El árbol se aplana: la jerarquía queda en `level`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutlineEntry {
+    /// Texto mostrado.
+    pub title: String,
+    /// Página de destino (desde 0). `None` si el marcador no lleva a una
+    /// página de este documento (sin destino, enlace web, otro archivo…).
+    pub page: Option<u32>,
+    /// Nivel de anidamiento (0 = raíz).
+    pub level: u32,
+}
+
 /// Información de un PDF.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PdfInfo {
@@ -176,6 +200,17 @@ pub struct PdfInfo {
     pub page_count: u32,
     /// Proporción alto/ancho de la primera página (para maquetar antes de renderizar).
     pub aspect_ratio: f64,
+}
+
+/// Todo lo que el lector necesita al abrir un PDF (ver [`PdfEngine::summary`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PdfSummary {
+    /// Páginas y proporción.
+    pub info: PdfInfo,
+    /// Título y autor.
+    pub metadata: BookMetadata,
+    /// Índice (vacío si no tiene).
+    pub outline: Vec<OutlineEntry>,
 }
 
 impl PdfEngine {
@@ -204,20 +239,7 @@ impl PdfEngine {
     /// # Errors
     /// Ver [`pdf_error`]: archivo inexistente, dañado o protegido.
     pub fn info(&self, path: &Path) -> CoreResult<PdfInfo> {
-        let document = self.open(path)?;
-        let pages = document.pages();
-        let page_count = u32::try_from(pages.len()).unwrap_or_default();
-        if page_count == 0 {
-            return Err(CoreError::NoPages(path.to_path_buf()));
-        }
-        let aspect_ratio = pages
-            .get(0)
-            .map(|page| f64::from(page.height().value) / f64::from(page.width().value.max(1.0)))
-            .unwrap_or(1.414);
-        Ok(PdfInfo {
-            page_count,
-            aspect_ratio,
-        })
+        document_info(&self.open(path)?, path)
     }
 
     /// Metadatos (título y autor) del PDF.
@@ -225,19 +247,33 @@ impl PdfEngine {
     /// # Errors
     /// Errores de apertura del archivo.
     pub fn metadata(&self, path: &Path) -> CoreResult<BookMetadata> {
+        Ok(document_metadata(&self.open(path)?))
+    }
+
+    /// Índice del documento (marcadores), aplanado en orden de lectura.
+    ///
+    /// Un PDF sin marcadores devuelve una lista vacía. Se conservan como
+    /// mucho [`MAX_OUTLINE_ENTRIES`] entradas y 8 niveles; los marcadores sin
+    /// título se omiten (sus hijos se conservan).
+    ///
+    /// # Errors
+    /// Errores de apertura del archivo.
+    pub fn outline(&self, path: &Path) -> CoreResult<Vec<OutlineEntry>> {
+        Ok(document_outline(&self.open(path)?, path))
+    }
+
+    /// [`info`](Self::info), [`metadata`](Self::metadata) y
+    /// [`outline`](Self::outline) con una sola apertura del archivo, que es
+    /// la parte cara (2–15 ms medidos con PDF reales de 750–850 páginas).
+    ///
+    /// # Errors
+    /// Los de [`info`](Self::info).
+    pub fn summary(&self, path: &Path) -> CoreResult<PdfSummary> {
         let document = self.open(path)?;
-        let tag = |kind| {
-            document
-                .metadata()
-                .get(kind)
-                .map(|t| crate::xml::collapse_whitespace(t.value()))
-                .filter(|v| !v.is_empty() && !looks_generated(v))
-        };
-        Ok(BookMetadata {
-            title: tag(PdfDocumentMetadataTagType::Title),
-            author: tag(PdfDocumentMetadataTagType::Author),
-            series: None,
-            series_index: None,
+        Ok(PdfSummary {
+            info: document_info(&document, path)?,
+            metadata: document_metadata(&document),
+            outline: document_outline(&document, path),
         })
     }
 
@@ -338,6 +374,117 @@ impl PdfEngine {
         }
         Ok(PageText { spans })
     }
+}
+
+fn document_info(document: &PdfDocument<'_>, path: &Path) -> CoreResult<PdfInfo> {
+    let pages = document.pages();
+    let page_count = u32::try_from(pages.len()).unwrap_or_default();
+    if page_count == 0 {
+        return Err(CoreError::NoPages(path.to_path_buf()));
+    }
+    let aspect_ratio = pages
+        .get(0)
+        .map(|page| f64::from(page.height().value) / f64::from(page.width().value.max(1.0)))
+        .unwrap_or(1.414);
+    Ok(PdfInfo {
+        page_count,
+        aspect_ratio,
+    })
+}
+
+fn document_metadata(document: &PdfDocument<'_>) -> BookMetadata {
+    let tag = |kind| {
+        document
+            .metadata()
+            .get(kind)
+            .map(|t| crate::xml::collapse_whitespace(t.value()))
+            .filter(|v| !v.is_empty() && !looks_generated(v))
+    };
+    BookMetadata {
+        title: tag(PdfDocumentMetadataTagType::Title),
+        author: tag(PdfDocumentMetadataTagType::Author),
+        series: None,
+        series_index: None,
+    }
+}
+
+fn document_outline(document: &PdfDocument<'_>, path: &Path) -> Vec<OutlineEntry> {
+    let mut walk = OutlineWalk {
+        page_count: document.pages().len(),
+        budget: MAX_OUTLINE_NODES,
+        entries: Vec::new(),
+    };
+    walk.visit(document.bookmarks().root(), 0);
+    if walk.budget == 0 || walk.entries.len() >= MAX_OUTLINE_ENTRIES {
+        tracing::debug!(path = %path.display(), "índice del PDF truncado");
+    }
+    walk.entries
+}
+
+/// Recorrido en profundidad del árbol de marcadores con topes de nodos,
+/// entradas y profundidad.
+struct OutlineWalk {
+    page_count: PdfPageIndex,
+    /// Nodos que aún se pueden visitar.
+    budget: usize,
+    entries: Vec<OutlineEntry>,
+}
+
+impl OutlineWalk {
+    /// Visita `first` y sus hermanos siguientes, con sus descendientes.
+    /// La recursión está acotada por [`MAX_OUTLINE_DEPTH`].
+    fn visit(&mut self, first: Option<PdfBookmark<'_>>, level: u32) {
+        let mut node = first;
+        while let Some(bookmark) = node {
+            if self.budget == 0 || self.entries.len() >= MAX_OUTLINE_ENTRIES {
+                return;
+            }
+            self.budget -= 1;
+            if let Some(title) = bookmark.title().as_deref().and_then(clean_title) {
+                self.entries.push(OutlineEntry {
+                    title,
+                    page: bookmark_page(&bookmark, self.page_count),
+                    level,
+                });
+            }
+            if level < MAX_OUTLINE_DEPTH {
+                self.visit(bookmark.first_child(), level + 1);
+            }
+            node = bookmark.next_sibling();
+        }
+    }
+}
+
+/// Página de destino de un marcador: su `/Dest` o, si no tiene, el destino de
+/// su acción `GoTo`. `None` si no existe o cae fuera del documento.
+fn bookmark_page(bookmark: &PdfBookmark<'_>, page_count: PdfPageIndex) -> Option<u32> {
+    let index = match bookmark.destination() {
+        Some(destination) => destination.page_index().ok(),
+        None => bookmark.action().and_then(|action| {
+            action
+                .as_local_destination_action()
+                .and_then(|local| local.destination().ok())
+                .and_then(|destination| destination.page_index().ok())
+        }),
+    }?;
+    if (0..page_count).contains(&index) {
+        u32::try_from(index).ok()
+    } else {
+        None
+    }
+}
+
+/// Normaliza el título de un marcador: espacios colapsados y longitud
+/// acotada. `None` si queda vacío.
+fn clean_title(raw: &str) -> Option<String> {
+    let title = crate::xml::collapse_whitespace(raw);
+    if title.is_empty() {
+        return None;
+    }
+    Some(match title.char_indices().nth(MAX_OUTLINE_TITLE_CHARS) {
+        Some((cut, _)) => format!("{}…", &title[..cut]),
+        None => title,
+    })
 }
 
 /// Página `index` del documento, o [`CoreError::PageOutOfRange`].
@@ -449,6 +596,22 @@ mod tests {
     #[test]
     fn real_titles_are_kept() {
         assert!(!looks_generated("Manual de Rust"));
+    }
+
+    #[test]
+    fn outline_titles_are_cleaned() {
+        assert_eq!(
+            clean_title("  Capítulo\n\t 2 ").as_deref(),
+            Some("Capítulo 2")
+        );
+        assert_eq!(clean_title(" \n "), None);
+    }
+
+    #[test]
+    fn long_outline_titles_are_cut_on_a_char_boundary() {
+        let title = clean_title(&"á".repeat(MAX_OUTLINE_TITLE_CHARS + 10)).expect("título");
+        assert_eq!(title.chars().count(), MAX_OUTLINE_TITLE_CHARS + 1);
+        assert!(title.ends_with('…'));
     }
 
     #[test]

@@ -83,10 +83,18 @@ export interface TocEntry {
   level: number;
 }
 
+/** Entrada del índice (marcadores) de un PDF. */
+export interface OutlineEntry {
+  title: string;
+  /** Página de destino (desde 0), o `null` si no lleva a ninguna página del documento. */
+  page: number | null;
+  level: number;
+}
+
 export type ReaderContent =
   | { type: "comic" }
   | { type: "epub"; spine: SpineItem[]; toc: TocEntry[] }
-  | { type: "pdf"; aspectRatio: number };
+  | { type: "pdf"; aspectRatio: number; outline: OutlineEntry[] };
 
 export interface ReadingProgress {
   locator: Locator;

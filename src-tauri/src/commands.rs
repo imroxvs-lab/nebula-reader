@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 
 use nebula_core::cover::cover_path;
-use nebula_core::pdf::PageText;
+use nebula_core::pdf::{OutlineEntry, PageText};
 use nebula_core::{
     Book, BookFormat, BookId, ImportReport, LibraryQuery, LibraryStats, Locator, OpenDocument,
     ReadingProgress, SpineItem, Timestamp, TocEntry, metadata, scan_paths,
@@ -64,6 +64,8 @@ pub enum ReaderContent {
     Pdf {
         /// Proporción alto/ancho de la primera página (para reservar espacio).
         aspect_ratio: f64,
+        /// Índice (marcadores del PDF); vacío si no tiene.
+        outline: Vec<OutlineEntry>,
     },
 }
 
@@ -168,17 +170,14 @@ pub async fn book_open(state: State<'_, AppState>, id: BookId) -> CommandResult<
             }
             let (units, content, fresh_metadata) = if book.format == BookFormat::Pdf {
                 // Los PDF no se mantienen abiertos: cada página se renderiza aparte.
-                let engine = state.pdf()?;
-                let info = engine.info(&book.path)?;
-                let fresh = if book.author.is_none() {
-                    engine.metadata(&book.path).ok().filter(|m| !m.is_empty())
-                } else {
-                    None
-                };
+                let summary = state.pdf()?.summary(&book.path)?;
+                let fresh = Some(summary.metadata)
+                    .filter(|m| book.author.is_none() && !m.is_empty());
                 (
-                    info.page_count as usize,
+                    summary.info.page_count as usize,
                     ReaderContent::Pdf {
-                        aspect_ratio: info.aspect_ratio,
+                        aspect_ratio: summary.info.aspect_ratio,
+                        outline: summary.outline,
                     },
                     fresh,
                 )
@@ -341,7 +340,20 @@ mod tests {
 
     #[test]
     fn reader_content_fields_are_camel_case() {
-        let json = serde_json::to_string(&ReaderContent::Pdf { aspect_ratio: 1.5 }).ok();
-        assert_eq!(json.as_deref(), Some(r#"{"type":"pdf","aspectRatio":1.5}"#));
+        let json = serde_json::to_string(&ReaderContent::Pdf {
+            aspect_ratio: 1.5,
+            outline: vec![OutlineEntry {
+                title: "Uno".to_owned(),
+                page: Some(2),
+                level: 0,
+            }],
+        })
+        .ok();
+        assert_eq!(
+            json.as_deref(),
+            Some(
+                r#"{"type":"pdf","aspectRatio":1.5,"outline":[{"title":"Uno","page":2,"level":0}]}"#
+            )
+        );
     }
 }

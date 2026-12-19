@@ -19,6 +19,7 @@
   } from "#lib/types.ts";
   import BookmarksPanel from "./BookmarksPanel.svelte";
   import PdfTextLayer from "./PdfTextLayer.svelte";
+  import TocPanel, { type TocItem } from "./TocPanel.svelte";
 
   let { book }: { book: Book } = $props();
 
@@ -78,7 +79,7 @@
   let layout = $state<PageLayout>("single");
   let direction = $state<ReadingDirection>("ltr");
   let chromeVisible = $state(true);
-  let showBookmarks = $state(false);
+  let panel = $state<"bookmarks" | null>(null);
   // El lector se recrea al cambiar de libro (`{#key}`), así que el id es fijo.
   const bookmarks = untrack(() => new BookmarkList(book.id));
   let viewer: HTMLDivElement | undefined = $state();
@@ -632,7 +633,7 @@
     chromeVisible = true;
     clearTimeout(hideTimer);
     hideTimer = setTimeout(() => {
-      if (!pointerOverChrome && !showBookmarks) chromeVisible = false;
+      if (!pointerOverChrome && panel === null) chromeVisible = false;
     }, CHROME_HIDE_MS);
   }
 
@@ -650,7 +651,7 @@
     else if (event.ctrlKey && key === "0") setZoom(1);
     else if (key === "F11" || key === "f") void toggleFullscreen();
     else if (key === "Escape") {
-      if (showBookmarks) showBookmarks = false;
+      if (panel) panel = null;
       else void (fullscreen ? toggleFullscreen() : back());
     } else if (key === "Home") goTo(0);
     else if (key === "End") goTo(pageCount - 1);
@@ -726,8 +727,42 @@
 
   function jumpTo(bookmark: Bookmark) {
     if (bookmark.locator.type !== "page") return;
-    showBookmarks = false;
+    panel = null;
     goTo(bookmark.locator.index);
+  }
+
+  function toggleBookmarksPanel() {
+    panel = panel === "bookmarks" ? null : "bookmarks";
+    showChrome();
+  }
+
+  // ---------- Índice (PDF) ----------
+
+  const outline = $derived(opened?.content.type === "pdf" ? opened.content.outline : []);
+  const tocItems = $derived<TocItem[]>(
+    outline.map((entry) => ({
+      title: entry.title,
+      level: entry.level,
+      page: entry.page === null ? null : entry.page + 1,
+      disabled: entry.page === null,
+    })),
+  );
+  /** Última entrada con destino en la página actual o antes. */
+  const currentOutline = $derived.by(() => {
+    let found = -1;
+    outline.forEach((entry, position) => {
+      if (entry.page !== null && entry.page <= index) found = position;
+    });
+    return found;
+  });
+  /** Índice lateral abierto: solo lo cierra su botón y empieza cerrado en cada documento. */
+  let tocOpen = $state(false);
+  const showToc = $derived(tocOpen && outline.length > 0);
+
+  function goToOutline(position: number) {
+    const target = outline[position]?.page;
+    if (target === null || target === undefined) return;
+    goTo(target);
   }
 
   /** Páginas mostradas en orden físico (de izquierda a derecha). */
@@ -837,11 +872,25 @@
       </button>
     </div>
 
+    {#if isPdf}
+      <button
+        class="tool"
+        class:selected={showToc}
+        aria-expanded={showToc}
+        onclick={() => (tocOpen = !tocOpen)}
+        aria-label="Índice"
+        title={outline.length === 0 ? "Este PDF no tiene índice" : "Índice"}
+        disabled={outline.length === 0}
+      >
+        <span class="icon" aria-hidden="true">&#xE8FD;</span>
+      </button>
+    {/if}
+
     <button
       class="tool"
-      class:selected={showBookmarks || marked}
-      aria-expanded={showBookmarks}
-      onclick={() => (showBookmarks = !showBookmarks)}
+      class:selected={panel === "bookmarks" || marked}
+      aria-expanded={panel === "bookmarks"}
+      onclick={toggleBookmarksPanel}
       aria-label="Marcadores"
       title="Marcadores (Ctrl+D marca la página actual)"
     >
@@ -858,98 +907,107 @@
     </button>
   </div>
 
-  {#if showBookmarks}
+  {#if panel === "bookmarks"}
     <div class="panel" role="dialog" aria-label="Marcadores">
       <h2>Marcadores</h2>
       <BookmarksPanel list={bookmarks} {marked} ontoggle={() => void toggleBookmark()} onjump={jumpTo} />
     </div>
   {/if}
 
-  <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div
-    class="viewer"
-    class:webtoon={layout === "webtoon"}
-    bind:this={viewer}
-    bind:clientWidth={viewerWidth}
-    bind:clientHeight={viewerHeight}
-    onwheel={onWheel}
-    onclick={onViewerClick}
-    onscroll={onViewerScroll}
-  >
-    {#if opened && layout === "webtoon"}
-      <div class="strip" style:width="{webtoonWidth}px" style:height="{webtoonOffsets[pageCount] ?? 0}px">
-        {#each webtoonMounted as page (page)}
-          {@const height = (webtoonOffsets[page + 1] ?? 0) - (webtoonOffsets[page] ?? 0)}
-          <img
-            class="strip-page"
-            src={urlFor(page, webtoonWidth)}
-            alt="Página {page + 1} de {pageCount}"
-            draggable="false"
-            decoding="async"
-            style:top="{webtoonOffsets[page]}px"
-            style:height="{height}px"
-            onload={(e) => rememberSize(page, e.currentTarget as HTMLImageElement)}
-          />
-        {/each}
-      </div>
-    {:else if opened}
-      <div class="spread">
-        {#each physical as { page, size } (page)}
-          {@const url = urlFor(page, size?.width ?? 0)}
-          {@const sharpLoaded = loaded[`${page}:${url}`] === true}
-          {@const showPreview = isPdf && !sharpLoaded && (scrubbing || !readyUrls.has(url))}
-          {@const text = isPdf && sharpLoaded && !scrubbing ? texts[page] : null}
-          <div
-            class="page"
-            class:sized={size !== undefined && (sizes[page] !== undefined || isPdf)}
-            style:width={size ? `${size.width}px` : null}
-            style:height={size ? `${size.height}px` : null}
-          >
-            {#if showPreview}
-              <!-- Vista previa de baja resolución mientras llega la nítida. -->
-              <img
-                class="layer"
-                src={previewUrlFor(page)}
-                alt=""
-                aria-hidden="true"
-                draggable="false"
-                onload={(e) => {
-                  rememberSize(page, e.currentTarget as HTMLImageElement);
-                  previewLoaded[page] = true;
-                }}
-              />
-            {/if}
-            {#if !scrubbing}
-              <img
-                class="layer"
-                src={url}
-                alt="Página {page + 1} de {pageCount}"
-                draggable="false"
-                onload={(e) => {
-                  rememberSize(page, e.currentTarget as HTMLImageElement);
-                  markReady(url);
-                  loaded[`${page}:${url}`] = true;
-                  failed[page] = false;
-                }}
-                onerror={() => (failed[page] = true)}
-              />
-            {/if}
-            {#if text && size}
-              <PdfTextLayer spans={text.spans} width={size.width} height={size.height} />
-            {/if}
-          </div>
-        {/each}
-      </div>
-      {#if visiblePages.some((page) => failed[page])}
-        <div class="status error">
-          <span class="icon" aria-hidden="true">&#xEB90;</span>
-          No se pudo mostrar la página {(visiblePages.find((page) => failed[page]) ?? 0) + 1}.
-        </div>
-      {:else if loading}
-        <div class="status"><span class="spinner" aria-hidden="true"></span></div>
-      {/if}
+  <div class="body">
+    {#if showToc}
+      <aside class="toc-side" aria-label="Índice">
+        <h2>Índice</h2>
+        <TocPanel items={tocItems} current={currentOutline} onselect={goToOutline} />
+      </aside>
     {/if}
+
+    <!-- svelte-ignore a11y_click_events_have_key_events -->
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div
+      class="viewer"
+      class:webtoon={layout === "webtoon"}
+      bind:this={viewer}
+      bind:clientWidth={viewerWidth}
+      bind:clientHeight={viewerHeight}
+      onwheel={onWheel}
+      onclick={onViewerClick}
+      onscroll={onViewerScroll}
+    >
+      {#if opened && layout === "webtoon"}
+        <div class="strip" style:width="{webtoonWidth}px" style:height="{webtoonOffsets[pageCount] ?? 0}px">
+          {#each webtoonMounted as page (page)}
+            {@const height = (webtoonOffsets[page + 1] ?? 0) - (webtoonOffsets[page] ?? 0)}
+            <img
+              class="strip-page"
+              src={urlFor(page, webtoonWidth)}
+              alt="Página {page + 1} de {pageCount}"
+              draggable="false"
+              decoding="async"
+              style:top="{webtoonOffsets[page]}px"
+              style:height="{height}px"
+              onload={(e) => rememberSize(page, e.currentTarget as HTMLImageElement)}
+            />
+          {/each}
+        </div>
+      {:else if opened}
+        <div class="spread">
+          {#each physical as { page, size } (page)}
+            {@const url = urlFor(page, size?.width ?? 0)}
+            {@const sharpLoaded = loaded[`${page}:${url}`] === true}
+            {@const showPreview = isPdf && !sharpLoaded && (scrubbing || !readyUrls.has(url))}
+            {@const text = isPdf && sharpLoaded && !scrubbing ? texts[page] : null}
+            <div
+              class="page"
+              class:sized={size !== undefined && (sizes[page] !== undefined || isPdf)}
+              style:width={size ? `${size.width}px` : null}
+              style:height={size ? `${size.height}px` : null}
+            >
+              {#if showPreview}
+                <!-- Vista previa de baja resolución mientras llega la nítida. -->
+                <img
+                  class="layer"
+                  src={previewUrlFor(page)}
+                  alt=""
+                  aria-hidden="true"
+                  draggable="false"
+                  onload={(e) => {
+                    rememberSize(page, e.currentTarget as HTMLImageElement);
+                    previewLoaded[page] = true;
+                  }}
+                />
+              {/if}
+              {#if !scrubbing}
+                <img
+                  class="layer"
+                  src={url}
+                  alt="Página {page + 1} de {pageCount}"
+                  draggable="false"
+                  onload={(e) => {
+                    rememberSize(page, e.currentTarget as HTMLImageElement);
+                    markReady(url);
+                    loaded[`${page}:${url}`] = true;
+                    failed[page] = false;
+                  }}
+                  onerror={() => (failed[page] = true)}
+                />
+              {/if}
+              {#if text && size}
+                <PdfTextLayer spans={text.spans} width={size.width} height={size.height} />
+              {/if}
+            </div>
+          {/each}
+        </div>
+        {#if visiblePages.some((page) => failed[page])}
+          <div class="status error">
+            <span class="icon" aria-hidden="true">&#xEB90;</span>
+            No se pudo mostrar la página {(visiblePages.find((page) => failed[page]) ?? 0) + 1}.
+          </div>
+        {:else if loading}
+          <div class="status"><span class="spinner" aria-hidden="true"></span></div>
+        {/if}
+      {/if}
+    </div>
   </div>
 
   {#if opened}
@@ -1124,8 +1182,34 @@
     font-variant-numeric: tabular-nums;
   }
 
+  /* Fila con el índice lateral (opcional) y el visor: el índice no tapa la página. */
+  .body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+  }
+
+  .toc-side {
+    flex: 0 0 300px;
+    min-width: 0;
+    overflow-y: auto;
+    /* Las barras del lector se superponen arriba y abajo. */
+    padding: 60px 8px 64px;
+    border-right: 1px solid rgba(255, 255, 255, 0.1);
+    background: rgba(28, 28, 34, 0.97);
+    --panel-hover: rgba(255, 255, 255, 0.08);
+    --panel-line: rgba(255, 255, 255, 0.14);
+  }
+
+  .toc-side h2 {
+    margin: 0 4px 8px;
+    font-size: 14px;
+    font-weight: 600;
+  }
+
   .viewer {
     flex: 1;
+    min-width: 0;
     min-height: 0;
     overflow: auto;
     display: grid;

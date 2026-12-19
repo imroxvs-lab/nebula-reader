@@ -9,10 +9,22 @@
   import { toasts } from "#lib/stores/toasts.svelte.ts";
   import type { Book, Bookmark, EpubStyle, EpubTheme, SpineItem, TocEntry } from "#lib/types.ts";
   import BookmarksPanel from "./BookmarksPanel.svelte";
+  import TocPanel, { type TocItem } from "./TocPanel.svelte";
 
   let { book }: { book: Book } = $props();
 
+  /** Posición de una entrada del índice: documento del spine y página dentro de él (desde 0). */
+  type TocPosition = { spine: number; page: number };
+  /** Paginación completa del libro para el tamaño y estilo actuales. */
+  type Pagination = { chapters: number[]; toc: (TocPosition | null)[] };
+
   const SAVE_DEBOUNCE_MS = 600;
+  /** Espera tras un cambio de tamaño o estilo antes de repaginar el libro entero. */
+  const MEASURE_DELAY_MS = 400;
+  /** Tope de espera por las imágenes de un capítulo al medirlo. */
+  const MEASURE_IMAGES_MS = 1500;
+  /** Paginaciones completas que se recuerdan (distintos tamaños o estilos). */
+  const MEASURE_CACHE_SIZE = 4;
   const CHROME_HIDE_MS = 3000;
   const WHEEL_LOCK_MS = 250;
   const STYLE_ID = "nebula-reader-style";
@@ -48,28 +60,82 @@
   const bookmarks = untrack(() => new BookmarkList(book.id));
   let chromeVisible = $state(true);
   let frame: HTMLIFrameElement | undefined = $state();
+  let frameWidth = $state(0);
+  let frameHeight = $state(0);
+  /** Iframe oculto con el que se pagina el libro entero en segundo plano. */
+  let measureFrame: HTMLIFrameElement | undefined = $state();
+  let pagination = $state<Pagination | null>(null);
+  /** Capítulo al que corresponde `pages` (mientras carga otro, aún es el anterior). */
+  let pagedChapter = $state(-1);
 
   const style = $derived(epubStyle.value);
   const colors = $derived(THEME_COLORS[style.theme]);
-  const totalSize = $derived(spine.reduce((sum, item) => sum + Math.max(item.size, 1), 0));
+  /** Tamaño acumulado antes de cada documento; el último valor es el total. */
+  const sizeOffsets = $derived.by(() => {
+    const result = [0];
+    for (const item of spine) result.push(result[result.length - 1] + Math.max(item.size, 1));
+    return result;
+  });
 
   /** Fracción del libro leída al terminar la página actual. */
   const percent = $derived.by(() => {
-    if (spine.length === 0 || totalSize === 0) return 0;
-    const before = spine.slice(0, chapter).reduce((sum, item) => sum + Math.max(item.size, 1), 0);
-    const current = Math.max(spine[chapter]?.size ?? 1, 1);
-    return Math.min(1, (before + ((page + 1) / pages) * current) / totalSize);
+    const total = sizeOffsets[sizeOffsets.length - 1];
+    if (spine.length === 0 || total === 0) return 0;
+    const current = sizeOffsets[chapter + 1] - sizeOffsets[chapter];
+    return Math.min(1, (sizeOffsets[chapter] + ((page + 1) / pages) * current) / total);
   });
 
-  /** Entrada del índice del capítulo actual (la última que apunta a él o antes). */
-  const currentToc = $derived.by(() => {
-    let found: TocEntry | null = null;
-    for (const entry of toc) {
-      const index = spine.findIndex((item) => item.href === entry.href);
-      if (index !== -1 && index <= chapter) found = entry;
-    }
+  /** Posición en el spine de cada ruta. */
+  const spineIndex = $derived(new Map(spine.map((item, index) => [item.href, index])));
+  /** Documento del spine al que apunta cada entrada del índice (−1 si a ninguno). */
+  const tocSpine = $derived(toc.map((entry) => spineIndex.get(entry.href) ?? -1));
+
+  /**
+   * Páginas de cada documento. El capítulo visible usa su recuento en vivo,
+   * que también refleja imágenes cargadas después de medirlo.
+   */
+  const chapterPages = $derived(
+    pagination?.chapters.map((count, index) => (index === chapter && pagedChapter === chapter ? pages : count)) ??
+      null,
+  );
+  /** Primera página (desde 0) de cada documento en el libro; el último valor es el total. */
+  const offsets = $derived.by(() => {
+    if (!chapterPages) return null;
+    const result = [0];
+    for (const count of chapterPages) result.push(result[result.length - 1] + count);
+    return result;
+  });
+  const totalPages = $derived(offsets ? offsets[offsets.length - 1] : null);
+  const globalPage = $derived(offsets && pagedChapter === chapter ? offsets[chapter] + page + 1 : null);
+
+  /**
+   * Entrada del índice de la posición actual: la última que empieza en esta
+   * página o antes. Sin paginación completa, solo se compara el capítulo.
+   */
+  const currentTocIndex = $derived.by(() => {
+    let found = -1;
+    toc.forEach((_, index) => {
+      const target = tocSpine[index];
+      if (target === -1 || target > chapter) return;
+      const at = pagination?.toc[index];
+      if (target === chapter && at && at.page > page) return;
+      found = index;
+    });
     return found;
   });
+  const currentToc = $derived<TocEntry | null>(toc[currentTocIndex] ?? null);
+
+  const tocItems = $derived<TocItem[]>(
+    toc.map((entry, index) => {
+      const at = pagination?.toc[index];
+      return {
+        title: entry.title,
+        level: entry.level,
+        page: at && offsets ? offsets[at.spine] + at.page + 1 : null,
+        disabled: tocSpine[index] === -1,
+      };
+    }),
+  );
 
   // ---------- Apertura y progreso ----------
 
@@ -134,10 +200,10 @@
   }
 
   /** Espera a que el iframe tenga su documento vacío (srcdoc) cargado. */
-  function frameReady(): Promise<void> {
+  function frameReady(target: () => HTMLIFrameElement | undefined = () => frame): Promise<void> {
     return new Promise((resolve) => {
       const check = () => {
-        const doc = frameDoc();
+        const doc = target()?.contentDocument;
         if (doc && doc.readyState === "complete" && doc.body) resolve();
         else setTimeout(check, 16);
       };
@@ -199,6 +265,21 @@
     await Promise.race([doc.fonts.ready, timeout]);
   }
 
+  /** Sustituye el contenido de `doc` por un documento del libro, saneado y con el estilo del lector. */
+  async function renderChapter(doc: Document, item: SpineItem) {
+    const source = await fetchChapter(item.href);
+    sanitize(source);
+    const head = ensureHead(source);
+    const base = source.createElementNS(source.documentElement.namespaceURI, "base") as HTMLBaseElement;
+    const directory = item.href.includes("/") ? item.href.slice(0, item.href.lastIndexOf("/") + 1) : "";
+    base.setAttribute("href", epubBase(book) + directory.split("/").map(encodeURIComponent).join("/"));
+    head.insertBefore(base, head.firstChild);
+
+    const imported = doc.importNode(source.documentElement, true);
+    doc.replaceChild(imported, doc.documentElement);
+    applyStyle(doc);
+  }
+
   async function loadChapter(
     index: number,
     target: { position?: number; fragment?: string | null; last?: boolean } = {},
@@ -208,17 +289,7 @@
     if (!doc || !item) return;
     loading = true;
     try {
-      const source = await fetchChapter(item.href);
-      sanitize(source);
-      const head = ensureHead(source);
-      const base = source.createElementNS(source.documentElement.namespaceURI, "base") as HTMLBaseElement;
-      const directory = item.href.includes("/") ? item.href.slice(0, item.href.lastIndexOf("/") + 1) : "";
-      base.setAttribute("href", epubBase(book) + directory.split("/").map(encodeURIComponent).join("/"));
-      head.insertBefore(base, head.firstChild);
-
-      const imported = doc.importNode(source.documentElement, true);
-      doc.replaceChild(imported, doc.documentElement);
-      applyStyle(doc);
+      await renderChapter(doc, item);
       chapter = index;
       await settle(doc);
       paginate();
@@ -292,13 +363,29 @@
     return frame?.contentWindow?.innerWidth ?? 1;
   }
 
+  /** Páginas (pantallas) que ocupa el documento cargado en `doc`. */
+  function countPages(doc: Document): number {
+    const scroller = doc.scrollingElement;
+    const width = doc.defaultView?.innerWidth ?? 1;
+    return scroller ? Math.max(1, Math.ceil((scroller.scrollWidth - 2) / width)) : 1;
+  }
+
+  /** Página (desde 0) de `doc` en la que está el ancla `fragment`; 0 si no existe. */
+  function fragmentPage(doc: Document, fragment: string, count: number): number {
+    const element = doc.getElementById(fragment) ?? doc.getElementsByName(fragment)[0];
+    const scroller = doc.scrollingElement;
+    if (!element || !scroller) return 0;
+    const left = element.getBoundingClientRect().left + scroller.scrollLeft;
+    const width = doc.defaultView?.innerWidth ?? 1;
+    return Math.min(count - 1, Math.max(0, Math.floor(left / width)));
+  }
+
   function paginate() {
     const doc = frameDoc();
-    const scroller = doc?.scrollingElement;
-    if (!scroller) return;
-    const width = pageWidth();
-    pages = Math.max(1, Math.ceil((scroller.scrollWidth - 2) / width));
+    if (!doc?.scrollingElement) return;
+    pages = countPages(doc);
     page = Math.min(page, pages - 1);
+    pagedChapter = chapter;
   }
 
   function scrollToPage() {
@@ -308,12 +395,99 @@
 
   function pageOfFragment(fragment: string): number {
     const doc = frameDoc();
-    const element = doc?.getElementById(fragment) ?? doc?.getElementsByName(fragment)[0];
-    const scroller = doc?.scrollingElement;
-    if (!element || !scroller) return 0;
-    const left = element.getBoundingClientRect().left + scroller.scrollLeft;
-    return Math.min(pages - 1, Math.max(0, Math.floor(left / pageWidth())));
+    return doc ? fragmentPage(doc, fragment, pages) : 0;
   }
+
+  // ---------- Paginación del libro entero ----------
+
+  /** Generación de la medición en curso: al cambiar, la anterior se abandona. */
+  let measureGeneration = 0;
+
+  /** Espera a las imágenes del documento (cambian su altura), con un tope. */
+  async function imagesSettled(doc: Document) {
+    const pending = [...doc.images]
+      .filter((image) => !image.complete)
+      .map(
+        (image) =>
+          new Promise<void>((resolve) => {
+            image.addEventListener("load", () => resolve(), { once: true });
+            image.addEventListener("error", () => resolve(), { once: true });
+          }),
+      );
+    if (pending.length === 0) return;
+    const timeout = new Promise<void>((resolve) => setTimeout(resolve, MEASURE_IMAGES_MS));
+    await Promise.race([Promise.all(pending), timeout]);
+  }
+
+  /**
+   * Pagina todos los documentos en el iframe oculto, que tiene el tamaño y el
+   * estilo del visible, y calcula dónde empieza cada entrada del índice.
+   */
+  async function measureBook(generation: number, key: string) {
+    const stale = () => generation !== measureGeneration;
+    await frameReady(() => measureFrame);
+    const doc = measureFrame?.contentDocument;
+    if (!doc || stale()) return;
+    const chapters: number[] = [];
+    const positions: (TocPosition | null)[] = toc.map(() => null);
+    const entriesBySpine = new Map<number, number[]>();
+    tocSpine.forEach((target, entry) => {
+      if (target === -1) return;
+      const entries = entriesBySpine.get(target);
+      if (entries) entries.push(entry);
+      else entriesBySpine.set(target, [entry]);
+    });
+    for (const [index, item] of spine.entries()) {
+      let count = 1;
+      try {
+        await renderChapter(doc, item);
+        await settle(doc);
+        await imagesSettled(doc);
+        if (stale()) return;
+        count = countPages(doc);
+      } catch {
+        // Documento ilegible: el lector tampoco podrá mostrarlo; cuenta como una página.
+      }
+      chapters.push(count);
+      for (const entry of entriesBySpine.get(index) ?? []) {
+        const fragment = toc[entry].fragment;
+        positions[entry] = { spine: index, page: fragment ? fragmentPage(doc, fragment, count) : 0 };
+      }
+      // Cede el hilo entre capítulos para no entorpecer la lectura.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      if (stale()) return;
+    }
+    // Libera el último capítulo medido (sus imágenes decodificadas siguen en memoria si no).
+    doc.body?.replaceChildren();
+    pagination = { chapters, toc: positions };
+    measured.delete(key);
+    measured.set(key, pagination);
+    if (measured.size > MEASURE_CACHE_SIZE) measured.delete(measured.keys().next().value ?? "");
+  }
+
+  /**
+   * Paginaciones recientes por tamaño y estilo. Abrir o cerrar el índice
+   * lateral cambia el ancho de la página: así no se recalcula cada vez.
+   */
+  const measured = new Map<string, Pagination>();
+
+  // Se repagina el libro al abrirlo y cuando cambia algo que mueve el texto
+  // (tamaño del lector, fuente, tamaño, interlineado o márgenes; no el tema).
+  $effect(() => {
+    if (!ready || !measureFrame || frameWidth === 0 || frameHeight === 0) return;
+    void spine;
+    void toc;
+    const key = [frameWidth, frameHeight, style.font, style.fontSize, style.lineHeight, style.margin].join("|");
+    const generation = ++measureGeneration;
+    const cached = measured.get(key);
+    untrack(() => (pagination = cached ?? null));
+    if (cached) return;
+    const timer = setTimeout(() => void measureBook(generation, key), MEASURE_DELAY_MS);
+    return () => {
+      clearTimeout(timer);
+      measureGeneration++;
+    };
+  });
 
   /** Recalcula páginas conservando la posición relativa (cambio de tamaño o de estilo). */
   function relayout() {
@@ -383,8 +557,64 @@
     }
   }
 
+  /** Inicio de un capítulo: documento del spine, página dentro de él y ancla. */
+  type ChapterStart = { spine: number; page: number; fragment: string | null };
+
+  /**
+   * Inicios de capítulo ordenados. Un capítulo es una entrada de primer nivel
+   * del índice (las subsecciones no cuentan); sin índice, cada documento del
+   * spine. En el documento visible la página del ancla se mide en vivo; en
+   * los demás se usa la paginación completa si ya está calculada (si no, se
+   * toma el principio del documento).
+   */
+  function chapterStarts(): ChapterStart[] {
+    const starts: ChapterStart[] = [];
+    toc.forEach((entry, index) => {
+      const target = tocSpine[index];
+      if (entry.level !== 0 || target === -1) return;
+      const at = !entry.fragment
+        ? 0
+        : target === chapter
+          ? pageOfFragment(entry.fragment)
+          : (pagination?.toc[index]?.page ?? 0);
+      starts.push({ spine: target, page: at, fragment: entry.fragment });
+    });
+    if (starts.length === 0)
+      return spine.map((_, index) => ({ spine: index, page: 0, fragment: null }));
+    return starts.sort((a, b) => a.spine - b.spine || a.page - b.page);
+  }
+
+  async function goToStart(start: ChapterStart) {
+    if (start.spine === chapter) {
+      page = start.page;
+      scrollToPage();
+    } else {
+      await loadChapter(start.spine, { fragment: start.fragment });
+    }
+  }
+
+  /** Salta al inicio del capítulo siguiente; si no hay más, al final del libro. */
+  async function nextChapter() {
+    if (loading) return;
+    const target = chapterStarts().find((s) => s.spine > chapter || (s.spine === chapter && s.page > page));
+    if (target) await goToStart(target);
+    else if (chapter < spine.length - 1 || page < pages - 1) await loadChapter(spine.length - 1, { last: true });
+  }
+
+  /**
+   * Salta al inicio del capítulo actual o, si ya está en él, al del anterior.
+   * Antes del primer capítulo (portada, créditos…) lleva al principio del
+   * libro.
+   */
+  async function previousChapter() {
+    if (loading) return;
+    const target = chapterStarts().findLast((s) => s.spine < chapter || (s.spine === chapter && s.page < page));
+    if (target) await goToStart(target);
+    else if (chapter > 0 || page > 0) await goToStart({ spine: 0, page: 0, fragment: null });
+  }
+
   async function goToHref(href: string, fragment: string | null) {
-    const index = spine.findIndex((item) => item.href === href);
+    const index = spineIndex.get(href) ?? -1;
     if (index === -1) return;
     panel = null;
     if (index === chapter) {
@@ -499,6 +729,8 @@
   function onKeydown(event: KeyboardEvent) {
     const key = event.key;
     if (event.ctrlKey && key.toLowerCase() === "d") void toggleBookmark();
+    else if (event.ctrlKey && key === "ArrowRight") void nextChapter();
+    else if (event.ctrlKey && key === "ArrowLeft") void previousChapter();
     else if (key === "ArrowRight" || key === "PageDown" || (key === " " && !event.shiftKey)) void next();
     else if (key === "ArrowLeft" || key === "PageUp" || (key === " " && event.shiftKey)) void previous();
     else if (key === "Home") void loadChapter(0);
@@ -534,7 +766,11 @@
     }
   }
 
-  function togglePanel(which: "toc" | "style" | "bookmarks") {
+  /** Índice lateral abierto: solo lo cierra su botón y empieza cerrado en cada documento. */
+  let tocOpen = $state(false);
+  const showToc = $derived(tocOpen && toc.length > 0);
+
+  function togglePanel(which: "style" | "bookmarks") {
     panel = panel === which ? null : which;
     showChrome();
   }
@@ -550,6 +786,7 @@
   class:chrome-hidden={!chromeVisible}
   style:--page-bg={colors.bg}
   style:--page-fg={colors.fg}
+  style:color-scheme={style.theme === "dark" ? "dark" : "light"}
   onmousemove={showChrome}
   role="application"
   aria-label="Lector de libros"
@@ -571,8 +808,9 @@
     </div>
     <button
       class="tool"
-      class:selected={panel === "toc"}
-      onclick={() => togglePanel("toc")}
+      class:selected={showToc}
+      aria-expanded={showToc}
+      onclick={() => (tocOpen = !tocOpen)}
       aria-label="Índice"
       title="Índice"
       disabled={toc.length === 0}
@@ -608,24 +846,7 @@
     </button>
   </div>
 
-  {#if panel === "toc"}
-    <div class="panel toc" role="dialog" aria-label="Índice">
-      <h2>Índice</h2>
-      <ul>
-        {#each toc as entry, index (index)}
-          <li>
-            <button
-              class:current={entry === currentToc}
-              style:padding-left="{12 + entry.level * 16}px"
-              onclick={() => goToHref(entry.href, entry.fragment)}
-            >
-              {entry.title}
-            </button>
-          </li>
-        {/each}
-      </ul>
-    </div>
-  {:else if panel === "bookmarks"}
+  {#if panel === "bookmarks"}
     <div class="panel" role="dialog" aria-label="Marcadores">
       <h2>Marcadores</h2>
       <BookmarksPanel list={bookmarks} {marked} ontoggle={() => void toggleBookmark()} onjump={(b) => void jumpTo(b)} />
@@ -711,16 +932,45 @@
     </div>
   {/if}
 
-  <div class="page-area">
-    <iframe
-      bind:this={frame}
-      title="Contenido de {book.title}"
-      sandbox="allow-same-origin"
-      {srcdoc}
-    ></iframe>
-    {#if loading}
-      <div class="status"><span class="spinner" aria-hidden="true"></span></div>
+  <div class="body">
+    {#if showToc}
+      <aside class="toc-side" aria-label="Índice">
+        <h2>Índice</h2>
+        <TocPanel
+          items={tocItems}
+          current={currentTocIndex}
+          onselect={(index) => void goToHref(toc[index].href, toc[index].fragment)}
+        />
+        {#if pagination === null}
+          <p class="note">Calculando páginas…</p>
+        {/if}
+      </aside>
     {/if}
+
+    <div class="page-area">
+      <iframe
+        bind:this={frame}
+        bind:clientWidth={frameWidth}
+        bind:clientHeight={frameHeight}
+        title="Contenido de {book.title}"
+        sandbox="allow-same-origin"
+        {srcdoc}
+      ></iframe>
+      <iframe
+        bind:this={measureFrame}
+        class="measure"
+        style:width="{frameWidth}px"
+        style:height="{frameHeight}px"
+        title="Paginación"
+        aria-hidden="true"
+        tabindex="-1"
+        sandbox="allow-same-origin"
+        {srcdoc}
+      ></iframe>
+      {#if loading}
+        <div class="status"><span class="spinner" aria-hidden="true"></span></div>
+      {/if}
+    </div>
   </div>
 
   <div
@@ -731,16 +981,40 @@
     onmouseenter={() => (pointerOverChrome = true)}
     onmouseleave={() => (pointerOverChrome = false)}
   >
-    <button class="tool" onclick={previous} aria-label="Página anterior">
+    <button
+      class="tool"
+      onclick={previousChapter}
+      disabled={chapter === 0 && page === 0}
+      aria-label="Capítulo anterior"
+      title="Inicio del capítulo o capítulo anterior (Ctrl+←)"
+    >
+      <span class="icon double" aria-hidden="true">&#xE76B;&#xE76B;</span>
+    </button>
+    <button class="tool" onclick={previous} aria-label="Página anterior" title="Página anterior (←)">
       <span class="icon" aria-hidden="true">&#xE76B;</span>
     </button>
     <div class="progress" aria-hidden="true"><span style:width="{percent * 100}%"></span></div>
-    <button class="tool" onclick={next} aria-label="Página siguiente">
+    <button class="tool" onclick={next} aria-label="Página siguiente" title="Página siguiente (→)">
       <span class="icon" aria-hidden="true">&#xE76C;</span>
     </button>
-    <span class="counter" title="Página {page + 1} de {pages} en este capítulo">
-      {page + 1}/{pages} · {percentLabel}
-    </span>
+    <button
+      class="tool"
+      onclick={nextChapter}
+      disabled={chapter === spine.length - 1 && page === pages - 1}
+      aria-label="Capítulo siguiente"
+      title="Capítulo siguiente (Ctrl+→)"
+    >
+      <span class="icon double" aria-hidden="true">&#xE76C;&#xE76C;</span>
+    </button>
+    {#if globalPage !== null && totalPages !== null}
+      <span class="counter" title="Página {page + 1} de {pages} en este capítulo">
+        {globalPage}/{totalPages} · {percentLabel}
+      </span>
+    {:else}
+      <span class="counter" title="Página {page + 1} de {pages} en este capítulo (calculando las del libro)">
+        {page + 1}/{pages} · {percentLabel}
+      </span>
+    {/if}
   </div>
 </div>
 
@@ -828,6 +1102,12 @@
     opacity: 0.35;
   }
 
+  /* Dos chevrones solapados: «saltar capítulo». */
+  .icon.double {
+    letter-spacing: -0.55em;
+    padding-right: 0.55em;
+  }
+
   .text-icon {
     font-family: Georgia, serif;
     font-weight: 600;
@@ -836,6 +1116,7 @@
   .page-area {
     position: relative;
     flex: 1;
+    min-width: 0;
     min-height: 0;
     padding: 28px 0;
   }
@@ -913,30 +1194,43 @@
     font-weight: 600;
   }
 
-  .toc ul {
-    list-style: none;
-    margin: 0;
-    padding: 0;
+  /* Índice lateral (opcional) y página en fila: el índice no tapa el texto. */
+  .body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
   }
 
-  .toc button {
-    width: 100%;
-    padding: 7px 12px;
-    border: none;
-    border-radius: var(--radius-sm);
-    background: transparent;
-    color: inherit;
-    text-align: left;
-    line-height: 18px;
+  .toc-side {
+    flex: 0 0 300px;
+    min-width: 0;
+    overflow-y: auto;
+    padding: 12px 8px;
+    border-right: 1px solid var(--chrome-line);
+    background: var(--chrome-bg);
+    --panel-hover: var(--chrome-hover);
+    --panel-line: var(--chrome-line);
   }
 
-  .toc button:hover {
-    background: var(--chrome-hover);
-  }
-
-  .toc button.current {
-    color: var(--accent);
+  .toc-side h2 {
+    margin: 0 4px 8px;
+    font-size: 14px;
     font-weight: 600;
+  }
+
+  .toc-side .note {
+    margin: 8px 4px 0;
+    font-size: 12px;
+    color: var(--chrome-muted);
+  }
+
+  /* Fuera de la vista pero con layout real (visibility conserva el tamaño). */
+  iframe.measure {
+    position: absolute;
+    top: 0;
+    left: 0;
+    visibility: hidden;
+    pointer-events: none;
   }
 
   .style .row {
@@ -989,8 +1283,11 @@
     color: inherit;
   }
 
+  /* La lista desplegable es nativa: sin color de fondo explícito usa el del
+     sistema (oscuro), y el texto debe usar el del tema. */
   .style select option {
-    color: #000;
+    background-color: var(--page-bg);
+    color: var(--page-fg);
   }
 
   .stepper,
