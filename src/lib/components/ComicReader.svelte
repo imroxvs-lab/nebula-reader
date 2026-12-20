@@ -930,13 +930,6 @@
   {/if}
 
   <div class="body">
-    {#if showToc}
-      <aside class="toc-side" aria-label="Índice">
-        <h2>Índice</h2>
-        <TocPanel items={tocItems} current={currentOutline} onselect={goToOutline} />
-      </aside>
-    {/if}
-
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div
@@ -1023,6 +1016,13 @@
         {/if}
       {/if}
     </div>
+
+    {#if showToc}
+      <aside class="toc-side" aria-label="Índice">
+        <h2>Índice</h2>
+        <TocPanel items={tocItems} current={currentOutline} onselect={goToOutline} />
+      </aside>
+    {/if}
   </div>
 
   {#if opened}
@@ -1197,7 +1197,8 @@
     font-variant-numeric: tabular-nums;
   }
 
-  /* Fila con el índice lateral (opcional) y el visor: el índice no tapa la página. */
+  /* Fila con el visor y el índice lateral (opcional) a la derecha, junto a los
+     botones de la barra: el índice no tapa la página. */
   .body {
     flex: 1;
     min-height: 0;
@@ -1210,7 +1211,7 @@
     overflow-y: auto;
     /* Las barras del lector se superponen arriba y abajo. */
     padding: 60px 8px 64px;
-    border-right: 1px solid rgba(255, 255, 255, 0.1);
+    border-left: 1px solid rgba(255, 255, 255, 0.1);
     background: rgba(28, 28, 34, 0.97);
     --panel-hover: rgba(255, 255, 255, 0.08);
     --panel-line: rgba(255, 255, 255, 0.14);

@@ -2,7 +2,7 @@
   import { untrack } from "svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { api, epubBase, epubUrl, errorMessage } from "#lib/api.ts";
-  import { FONT_SIZE, LINE_HEIGHT, MARGINS, epubStyle } from "#lib/stores/epubStyle.svelte.ts";
+  import { FONT_SIZE, LAYOUT_OPTIONS, LINE_HEIGHT, MARGINS, epubStyle } from "#lib/stores/epubStyle.svelte.ts";
   import { BookmarkList } from "#lib/stores/bookmarks.svelte.ts";
   import { library } from "#lib/stores/library.svelte.ts";
   import { nav } from "#lib/stores/nav.svelte.ts";
@@ -27,8 +27,21 @@
   const CHROME_HIDE_MS = 3000;
   const WHEEL_LOCK_MS = 250;
   const STYLE_ID = "nebula-reader-style";
-  /** A partir de este ancho de página se muestran dos columnas (como un libro abierto). */
+  /** En modo «Dos páginas», ancho mínimo para mostrar dos columnas (como un libro abierto). */
   const TWO_COLUMNS_FROM = 1000;
+  /** Modo continuo: ancho máximo del texto, en `rem` (escala con el tamaño de letra). */
+  const SCROLL_MAX_REM = 46;
+  /** Modo continuo: pantallas de texto que se tienen cargadas por delante y por detrás. */
+  const SCROLL_PRELOAD_SCREENS = 2;
+  /**
+   * Modo continuo: los capítulos más alejados de la vista que esto (en pantallas)
+   * se descargan. Mayor que la precarga para que no se carguen y descarguen en bucle.
+   */
+  const SCROLL_KEEP_SCREENS = 4;
+  /** Desplazamiento de las flechas arriba y abajo en modo continuo, en píxeles. */
+  const SCROLL_LINE_PX = 48;
+  const SECTION_CLASS = "nebula-chapter";
+  const XLINK_NS = "http://www.w3.org/1999/xlink";
   /** Elementos que nunca deben llegar al documento mostrado. */
   const BLOCKED = "script, iframe, frame, object, embed, applet, form, meta[http-equiv], base";
 
@@ -66,9 +79,21 @@
   let pagination = $state.raw<Pagination | null>(null);
   /** Capítulo al que corresponde `pages` (mientras carga otro, aún es el anterior). */
   let pagedChapter = $state(-1);
+  /** El documento mostrado está en modo continuo (puede ir un instante por detrás del ajuste). */
+  let continuous = $state(false);
+  /** Modo continuo: fracción del capítulo actual en lo alto y en lo bajo de la vista. */
+  let scrollTopFraction = $state(0);
+  let scrollEndFraction = $state(0);
+  /** Modo continuo: la vista está al principio o al final del libro. */
+  let scrollAtStart = $state(true);
+  let scrollAtEnd = $state(false);
+  /** Modo continuo: entrada del índice según la posición real de los títulos. */
+  let scrollTocIndex = $state(-1);
 
   const style = $derived(epubStyle.value);
   const colors = $derived(THEME_COLORS[style.theme]);
+  /** Columnas de la paginación según la disposición elegida y el ancho del lector. */
+  const columns = $derived(style.layout === "double" && frameWidth >= TWO_COLUMNS_FROM ? 2 : 1);
   /** Tamaño acumulado antes de cada documento; el último valor es el total. */
   const sizeOffsets = $derived.by(() => {
     const result = [0];
@@ -76,12 +101,17 @@
     return result;
   });
 
-  /** Fracción del libro leída al terminar la página actual. */
+  /** Posición de lectura dentro del documento actual (0–1), la que se guarda. */
+  const position = $derived(continuous ? scrollTopFraction : pages > 1 ? page / pages : 0);
+
+  /** Fracción del libro leída hasta lo último visible. */
   const percent = $derived.by(() => {
     const total = sizeOffsets[sizeOffsets.length - 1];
     if (spine.length === 0 || total === 0) return 0;
+    if (continuous && scrollAtEnd) return 1;
     const current = sizeOffsets[chapter + 1] - sizeOffsets[chapter];
-    return Math.min(1, (sizeOffsets[chapter] + ((page + 1) / pages) * current) / total);
+    const read = continuous ? scrollEndFraction : (page + 1) / pages;
+    return Math.min(1, (sizeOffsets[chapter] + read * current) / total);
   });
 
   /** Posición en el spine de cada ruta. */
@@ -96,11 +126,28 @@
     for (const count of pagination.chapters) result.push(result[result.length - 1] + count);
     return result;
   });
+  /**
+   * Página del documento actual. En modo continuo no hay páginas: se usa la
+   * equivalente de la paginación medida (de una columna).
+   */
+  const chapterPage = $derived.by(() => {
+    if (!continuous) return page;
+    const count = pagination?.chapters[chapter];
+    // La posición de desplazamiento es un número entero de píxeles: sin la
+    // tolerancia (1 % de página), saltar al inicio de una página daría la anterior.
+    return count ? Math.min(count - 1, Math.floor(scrollTopFraction * count + 0.01)) : 0;
+  });
   // Solo las páginas posteriores al capítulo visible se desplazan si las
   // imágenes tardías cambian su recuento respecto a la medición.
-  const pageDelta = $derived(pagination && pagedChapter === chapter ? pages - pagination.chapters[chapter] : 0);
+  const pageDelta = $derived(
+    !continuous && pagination && pagedChapter === chapter ? pages - pagination.chapters[chapter] : 0,
+  );
   const totalPages = $derived(offsets ? offsets[offsets.length - 1] + pageDelta : null);
-  const globalPage = $derived(offsets && pagedChapter === chapter ? offsets[chapter] + page + 1 : null);
+  const globalPage = $derived(
+    offsets && (continuous || pagedChapter === chapter) ? offsets[chapter] + chapterPage + 1 : null,
+  );
+  const atStart = $derived(continuous ? scrollAtStart : chapter === 0 && page === 0);
+  const atEnd = $derived(continuous ? scrollAtEnd : chapter === spine.length - 1 && page === pages - 1);
 
   /**
    * Entrada del índice de la posición actual: la última que empieza en esta
@@ -109,7 +156,7 @@
   const findSection = $derived(
     tocLookup(pagination?.toc ?? tocSpine.map((spine) => spine < 0 ? null : { spine, page: 0 })),
   );
-  const currentTocIndex = $derived(findSection(chapter, page));
+  const currentTocIndex = $derived(continuous ? scrollTocIndex : findSection(chapter, chapterPage));
   const currentToc = $derived<TocEntry | null>(toc[currentTocIndex] ?? null);
 
   const tocItems = $derived<TocItem[]>(
@@ -142,11 +189,13 @@
         toc = opened.content.toc;
         const locator = opened.progress?.locator;
         const start = locator?.type === "epub" ? locator : { spine: 0, position: 0 };
+        // La disposición decide cómo se monta el documento: hay que conocerla antes.
+        await epubStyle.load();
         await frameReady(() => frame, lifetime.signal);
         if (lifetime.signal.aborted) return;
         const doc = frameDoc();
         if (doc) attachHandlers(doc);
-        await loadChapter(Math.min(start.spine, spine.length - 1), { position: start.position });
+        await openAt(Math.min(start.spine, spine.length - 1), { position: start.position });
         if (!lifetime.signal.aborted) ready = true;
       })
       .catch((error) => {
@@ -157,6 +206,8 @@
     return () => {
       lifetime.abort();
       chapterRequest?.abort();
+      scrollSession?.abort();
+      stopObservingSections();
       void api.closeBook(id).catch(() => {});
     };
   });
@@ -165,7 +216,7 @@
   $effect(() => {
     if (!ready) return;
     const id = book.id;
-    const locator = { type: "epub" as const, spine: chapter, position: pages > 1 ? page / pages : 0 };
+    const locator = { type: "epub" as const, spine: chapter, position };
     const fraction = percent;
     const save = () => void api.saveProgress(id, locator, fraction).catch(() => {});
     pendingSave = save;
@@ -270,7 +321,10 @@
     await waitForResources(Promise.all(sheets).then(() => doc.fonts.ready), 1500, signal);
   }
 
-  /** Sustituye el contenido de `doc` por un documento del libro, saneado y con el estilo del lector. */
+  /**
+   * Sustituye el contenido de `doc` por un documento del libro, saneado y con
+   * el estilo paginado del lector.
+   */
   async function renderChapter(doc: Document, item: SpineItem, signal: AbortSignal) {
     const source = await fetchChapter(item.href, signal);
     signal.throwIfAborted();
@@ -283,17 +337,25 @@
 
     const imported = doc.importNode(source.documentElement, true);
     doc.replaceChild(imported, doc.documentElement);
-    applyStyle(doc);
+    applyStyle(doc, false);
+  }
+
+  /** Destino dentro de un documento: posición relativa, ancla o final. */
+  type Target = { position?: number; fragment?: string | null; last?: boolean };
+
+  /** Muestra un documento en la disposición actual (paginada o continua). */
+  function openAt(index: number, target: Target = {}): Promise<void> {
+    return style.layout === "scroll" ? openScroll(index, target) : loadChapter(index, target);
   }
 
   let chapterRequest: AbortController | undefined;
-  async function loadChapter(
-    index: number,
-    target: { position?: number; fragment?: string | null; last?: boolean } = {},
-  ) {
+  async function loadChapter(index: number, target: Target = {}) {
     const doc = frameDoc();
     const item = spine[index];
     if (!doc || !item) return;
+    scrollSession?.abort();
+    stopObservingSections();
+    scrollSession = undefined;
     chapterRequest?.abort();
     chapterRequest = new AbortController();
     const { signal } = chapterRequest;
@@ -301,6 +363,7 @@
     try {
       await renderChapter(doc, item, signal);
       if (signal.aborted) return;
+      continuous = false;
       chapter = index;
       await settle(doc, signal);
       if (signal.aborted) return;
@@ -317,30 +380,42 @@
     }
   }
 
-  function styleSheet(current: EpubStyle): string {
+  function styleSheet(current: EpubStyle, scroll: boolean, columnCount: number): string {
     const margin = Math.round(current.margin);
-    // n columnas por página: ancho = (W − 2·n·M) / n y hueco 2·M, de modo que el
-    // paso entre páginas es exactamente el ancho de la ventana (W).
-    const columns = pageWidth() >= TWO_COLUMNS_FROM ? 2 : 1;
     const font =
       current.font === "original"
         ? ""
         : `body, body *:not(code):not(pre):not(kbd):not(samp) { font-family: ${FONT_STACKS[current.font]} !important; }`;
+    const layout = scroll
+      ? // La tira se centra con un ancho máximo de lectura cómodo. Hay barra de
+        // desplazamiento: el ancho se toma del documento (%), no de la ventana
+        // (vw), que la incluye.
+        `html { overflow-x: hidden !important; overflow-y: auto !important; overflow-anchor: none !important; }
+         body { padding: 2rem max(${margin}px, calc((100% - ${SCROLL_MAX_REM}rem) / 2)) 40vh !important; }
+         section.${SECTION_CLASS} { display: flow-root; }
+         section.${SECTION_CLASS} + section.${SECTION_CLASS} { margin-top: 3rem; }`
+      : // n columnas por página: ancho = (W − 2·n·M) / n y hueco 2·M, de modo que el
+        // paso entre páginas es exactamente el ancho de la ventana (W).
+        `html { height: 100% !important; overflow: hidden !important; }
+         body {
+           padding: 0 ${margin}px !important; height: 100vh !important;
+           column-width: calc((100vw - ${margin * 2 * columnCount}px) / ${columnCount}) !important;
+           column-gap: ${margin * 2}px !important; column-fill: auto !important;
+         }`;
     return `
       html {
-        height: 100% !important; margin: 0 !important; padding: 0 !important;
-        overflow: hidden !important; font-size: ${current.fontSize}% !important;
+        margin: 0 !important; padding: 0 !important;
+        font-size: ${current.fontSize}% !important;
         background: ${colors.bg} !important;
       }
       body {
-        margin: 0 !important; padding: 0 ${margin}px !important; box-sizing: border-box !important;
-        height: 100vh !important; max-width: none !important; min-width: 0 !important;
-        column-width: calc((100vw - ${margin * 2 * columns}px) / ${columns}) !important;
-        column-gap: ${margin * 2}px !important; column-fill: auto !important;
+        margin: 0 !important; box-sizing: border-box !important;
+        max-width: none !important; min-width: 0 !important;
         background: ${colors.bg} !important; color: ${colors.fg} !important;
         line-height: ${current.lineHeight} !important;
         overflow-wrap: break-word; hyphens: auto; -webkit-font-smoothing: antialiased;
       }
+      ${layout}
       body p, body li, body div, body blockquote, body dd { line-height: ${current.lineHeight} !important; }
       body *:not(svg):not(svg *) { color: inherit !important; background-color: transparent !important; }
       body a:link, body a:visited, body a:link *, body a:visited * { color: ${colors.link} !important; }
@@ -355,7 +430,7 @@
     `;
   }
 
-  function applyStyle(doc: Document) {
+  function applyStyle(doc: Document, scroll: boolean) {
     const head = doc.head ?? doc.documentElement;
     let element = doc.getElementById(STYLE_ID);
     if (!element) {
@@ -364,7 +439,7 @@
     }
     // Siempre al final, para tener prioridad sobre las hojas del libro.
     if (head.lastElementChild !== element) head.appendChild(element);
-    const css = styleSheet(style);
+    const css = styleSheet(style, scroll, columns);
     // Reescribir un <style> dispara su evento `load`: solo si cambia.
     if (element.textContent !== css) element.textContent = css;
   }
@@ -486,7 +561,8 @@
     if (!ready || !measureFrame || frameWidth === 0 || frameHeight === 0) return;
     void spine;
     void toc;
-    const key = [frameWidth, frameHeight, style.font, style.fontSize, style.lineHeight, style.margin].join("|");
+    // En modo continuo se mide con una columna: la clave depende de las columnas, no del modo.
+    const key = [frameWidth, frameHeight, style.font, style.fontSize, style.lineHeight, style.margin, columns].join("|");
     const cached = measured.get(key);
     untrack(() => (pagination = cached ?? null));
     if (cached) return;
@@ -504,11 +580,20 @@
   function relayout() {
     const doc = frameDoc();
     if (!doc || !ready) return;
-    const position = pages > 1 ? page / pages : 0;
-    applyStyle(doc);
+    if (continuous) {
+      captureAnchor(doc);
+      applyStyle(doc, true);
+      requestAnimationFrame(() => {
+        restoreAnchor(doc, true);
+        updateScrollState();
+      });
+      return;
+    }
+    const at = pages > 1 ? page / pages : 0;
+    applyStyle(doc, false);
     requestAnimationFrame(() => {
       paginate();
-      page = Math.min(pages - 1, Math.floor(position * pages + 1e-6));
+      page = Math.min(pages - 1, Math.floor(at * pages + 1e-6));
       scrollToPage();
     });
   }
@@ -528,7 +613,17 @@
     void style.fontSize;
     void style.lineHeight;
     void style.margin;
+    void columns;
     untrack(relayout);
+  });
+
+  // Cambio entre paginado y continuo: se reconstruye el documento en la misma posición.
+  $effect(() => {
+    const scroll = style.layout === "scroll";
+    if (!ready) return;
+    untrack(() => {
+      if (scroll !== continuous) void openAt(chapter, { position });
+    });
   });
 
   $effect(() => {
@@ -546,11 +641,385 @@
     };
   });
 
+  // ---------- Desplazamiento continuo ----------
+  //
+  // El libro se muestra como una tira: cada documento del spine es una
+  // <section> dentro del mismo <body>. Solo se tiene cargada una ventana de
+  // capítulos alrededor de la vista; al desplazarse se añaden por arriba y por
+  // abajo y se descargan los lejanos. El ancla de lectura (un elemento visible)
+  // mantiene la posición cuando cambia el contenido por encima de la vista.
+
+  /** Sesión del modo continuo: se cancela al reconstruir el documento o salir del modo. */
+  let scrollSession: AbortController | undefined;
+  /** Hojas de estilo ya añadidas al documento continuo (cada capítulo puede repetirlas). */
+  const continuousSheets = new Set<string>();
+  /**
+   * Elemento visible en lo alto de la vista, su posición y el desplazamiento con
+   * el que se tomó: si este cambia, se movió el lector y no hay que compensar.
+   */
+  let scrollAnchor: { element: Element; top: number; scrollTop: number } | null = null;
+  /**
+   * Vigila la altura de los capítulos de la tira. Chromium recoloca el texto en
+   * cuanto conoce el tamaño de una imagen, antes de su evento `load`; solo un
+   * observador de tamaño permite compensarlo antes de que se vea.
+   */
+  let sectionObserver: ResizeObserver | undefined;
+  let windowBusy = false;
+
+  function observeSection(section: HTMLElement) {
+    sectionObserver ??= new ResizeObserver(() => {
+      const doc = frameDoc();
+      if (doc && continuous) restoreAnchor(doc);
+    });
+    sectionObserver.observe(section);
+  }
+
+  function stopObservingSections() {
+    sectionObserver?.disconnect();
+    sectionObserver = undefined;
+  }
+
+  function sectionList(doc: Document): HTMLElement[] {
+    return [...doc.querySelectorAll<HTMLElement>(`body > section.${SECTION_CLASS}`)];
+  }
+
+  function sectionSpine(section: HTMLElement): number {
+    return Number(section.dataset.spine);
+  }
+
+  function findSectionFor(doc: Document, index: number): HTMLElement | undefined {
+    return doc.querySelector<HTMLElement>(`body > section.${SECTION_CLASS}[data-spine="${index}"]`) ?? undefined;
+  }
+
+  function findInSection(section: HTMLElement, fragment: string): Element | null {
+    const escaped = CSS.escape(fragment);
+    return section.querySelector(`[id="${escaped}"]`) ?? section.querySelector(`[name="${escaped}"]`);
+  }
+
+  /** Posición vertical de un destino si su documento está cargado; `null` si no. */
+  function targetY(doc: Document, index: number, target: Target): number | null {
+    const section = findSectionFor(doc, index);
+    const scroller = doc.scrollingElement;
+    if (!section || !scroller) return null;
+    const element = target.fragment ? findInSection(section, target.fragment) : null;
+    if (element) return element.getBoundingClientRect().top + scroller.scrollTop;
+    if (target.last) return section.offsetTop + section.offsetHeight - scroller.clientHeight;
+    return section.offsetTop + (target.position ?? 0) * section.offsetHeight;
+  }
+
+  /** Va a un destino: directamente si está cargado; si no, se reconstruye la tira a su alrededor. */
+  async function scrollToTarget(index: number, target: Target = {}) {
+    const doc = frameDoc();
+    const y = doc ? targetY(doc, index, target) : null;
+    if (doc?.scrollingElement && y !== null) {
+      doc.scrollingElement.scrollTop = Math.max(0, y);
+      updateScrollState();
+    } else {
+      await openScroll(index, target);
+    }
+  }
+
+  function captureAnchor(doc: Document) {
+    const view = doc.defaultView;
+    let element = view ? doc.elementFromPoint(view.innerWidth / 2, 8) : null;
+    // En los márgenes (fuera del texto) el ancla es la sección visible en lo alto.
+    if (!element?.closest(`section.${SECTION_CLASS}`))
+      element = sectionList(doc).find((section) => section.getBoundingClientRect().bottom > 0) ?? null;
+    const scrollTop = doc.scrollingElement?.scrollTop ?? 0;
+    scrollAnchor = element ? { element, top: element.getBoundingClientRect().top, scrollTop } : null;
+  }
+
+  /** Aplica `mutate` sin que se mueva `reference` en pantalla (contenido añadido o quitado encima). */
+  function keepInPlace(doc: Document, reference: Element, mutate: () => void) {
+    const before = reference.getBoundingClientRect().top;
+    mutate();
+    const delta = reference.getBoundingClientRect().top - before;
+    const scroller = doc.scrollingElement;
+    if (scroller && Math.abs(delta) >= 1) scroller.scrollTop += delta;
+    captureAnchor(doc);
+  }
+
+  /** Devuelve el ancla a su sitio si el contenido se movió sin que se desplazara el lector. */
+  function restoreAnchor(doc: Document, force = false) {
+    const scroller = doc.scrollingElement;
+    if (!scrollAnchor?.element.isConnected || !scroller) return;
+    if (!force && Math.abs(scroller.scrollTop - scrollAnchor.scrollTop) >= 1) return;
+    const delta = scrollAnchor.element.getBoundingClientRect().top - scrollAnchor.top;
+    if (Math.abs(delta) < 1) return;
+    scroller.scrollTop += delta;
+    scrollAnchor.scrollTop = scroller.scrollTop;
+  }
+
+  /**
+   * Las rutas relativas del capítulo se vuelven absolutas: en la tira conviven
+   * capítulos de carpetas distintas y no puede haber un `<base>` por capítulo.
+   */
+  function absolutizeUrls(source: Document, base: string) {
+    const resolve = (value: string) => {
+      try {
+        return new URL(value.trim(), base).href;
+      } catch {
+        return value;
+      }
+    };
+    for (const element of source.querySelectorAll("*")) {
+      for (const name of ["src", "href", "poster"]) {
+        const value = element.getAttribute(name);
+        if (value !== null) element.setAttribute(name, resolve(value));
+      }
+      const xlink = element.getAttributeNS(XLINK_NS, "href");
+      if (xlink !== null) element.setAttributeNS(XLINK_NS, "xlink:href", resolve(xlink));
+      const srcset = element.getAttribute("srcset");
+      if (srcset !== null) {
+        const candidates = srcset.split(",").map((candidate) => {
+          const [url, ...descriptor] = candidate.trim().split(/\s+/);
+          return [resolve(url), ...descriptor].join(" ");
+        });
+        element.setAttribute("srcset", candidates.join(", "));
+      }
+    }
+  }
+
+  /** Añade al documento continuo las hojas de estilo del capítulo que aún no estén. */
+  function adoptStyles(doc: Document, source: Document, base: string) {
+    const ours = doc.getElementById(STYLE_ID);
+    for (const node of source.querySelectorAll('link[rel~="stylesheet"], style')) {
+      const isLink = node.localName === "link";
+      let key: string;
+      let copy: Element;
+      if (isLink) {
+        key = `link:${node.getAttribute("href")}`;
+        copy = doc.createElement("link");
+        copy.setAttribute("rel", "stylesheet");
+        copy.setAttribute("href", node.getAttribute("href") ?? "");
+      } else {
+        // Las url() de un <style> son relativas al capítulo.
+        const css = (node.textContent ?? "").replace(
+          /url\(\s*(['"]?)([^'")]+)\1\s*\)/g,
+          (match, _quote: string, url: string) => {
+            try {
+              return `url("${new URL(url, base).href}")`;
+            } catch {
+              return match;
+            }
+          },
+        );
+        key = `style:${css}`;
+        copy = doc.createElement("style");
+        copy.textContent = css;
+      }
+      if (continuousSheets.has(key)) continue;
+      continuousSheets.add(key);
+      doc.head.insertBefore(copy, ours);
+    }
+  }
+
+  /** Crea la <section> de un documento del spine. Si no se puede leer, deja un aviso en su lugar. */
+  async function buildSection(doc: Document, index: number, signal: AbortSignal): Promise<HTMLElement> {
+    const item = spine[index];
+    const section = doc.createElement("section");
+    section.className = SECTION_CLASS;
+    section.dataset.spine = String(index);
+    try {
+      const source = await fetchChapter(item.href, signal);
+      signal.throwIfAborted();
+      sanitize(source);
+      const base = epubBase(book) + item.href.split("/").map(encodeURIComponent).join("/");
+      absolutizeUrls(source, base);
+      adoptStyles(doc, source, base);
+      const body = source.body ?? source.querySelector("body");
+      if (body) {
+        // Las clases y estilos del <body> del capítulo pasan a su sección.
+        const bodyClass = body.getAttribute("class");
+        if (bodyClass) section.className += ` ${bodyClass}`;
+        for (const name of ["style", "lang", "dir"]) {
+          const value = body.getAttribute(name);
+          if (value !== null) section.setAttribute(name, value);
+        }
+        for (const node of body.childNodes) section.append(doc.importNode(node, true));
+      }
+    } catch (error) {
+      if (signal.aborted) throw error;
+      const notice = doc.createElement("p");
+      notice.textContent = "No se pudo mostrar este capítulo.";
+      section.append(notice);
+    }
+    return section;
+  }
+
+  /** Monta la tira a partir del documento `index` y coloca la vista en `target`. */
+  async function openScroll(index: number, target: Target = {}) {
+    const doc = frameDoc();
+    if (!doc || !spine[index]) return;
+    chapterRequest?.abort();
+    scrollSession?.abort();
+    scrollSession = new AbortController();
+    const { signal } = scrollSession;
+    loading = true;
+    try {
+      const html = doc.createElement("html");
+      html.append(doc.createElement("head"), doc.createElement("body"));
+      doc.replaceChild(html, doc.documentElement);
+      continuousSheets.clear();
+      stopObservingSections();
+      applyStyle(doc, true);
+      const section = await buildSection(doc, index, signal);
+      if (signal.aborted) return;
+      doc.body.append(section);
+      observeSection(section);
+      continuous = true;
+      chapter = index;
+      await settle(doc, signal);
+      if (signal.aborted) return;
+      const y = targetY(doc, index, target);
+      if (doc.scrollingElement && y !== null) doc.scrollingElement.scrollTop = Math.max(0, y);
+      updateScrollState();
+    } catch (error) {
+      if (!signal.aborted) toasts.show("error", "No se pudo mostrar el capítulo", errorMessage(error));
+    } finally {
+      if (!signal.aborted) loading = false;
+    }
+  }
+
+  let scrollFrame = 0;
+  function scheduleScrollUpdate() {
+    if (scrollFrame) return;
+    scrollFrame = requestAnimationFrame(() => {
+      scrollFrame = 0;
+      updateScrollState();
+    });
+  }
+
+  /**
+   * Entrada del índice de la posición actual en modo continuo, por la posición
+   * real de cada título: la de más abajo que ya está en el primer cuarto de la
+   * vista. Si ninguna del capítulo lo está, la última de los capítulos anteriores.
+   */
+  function visibleTocEntry(section: HTMLElement, height: number): number {
+    const index = sectionSpine(section);
+    let found = -1;
+    let foundTop = -Infinity;
+    tocSpine.forEach((target, entry) => {
+      if (target !== index) return;
+      const fragment = toc[entry].fragment;
+      const element = fragment ? findInSection(section, fragment) : section;
+      const top = element?.getBoundingClientRect().top;
+      if (top !== undefined && top <= height / 4 && top >= foundTop) {
+        found = entry;
+        foundTop = top;
+      }
+    });
+    return found !== -1 ? found : findSection(index, -1);
+  }
+
+  /** Recalcula el capítulo y la posición visibles y amplía o recorta la ventana de capítulos. */
+  function updateScrollState() {
+    const doc = frameDoc();
+    const scroller = doc?.scrollingElement;
+    if (!doc || !scroller || !continuous) return;
+    // Antes de tomar el ancla nueva se corrige lo que se haya movido sin desplazar
+    // el lector (p. ej. una imagen que acaba de conocer su tamaño): esta llamada
+    // puede llegar en el mismo fotograma que el cambio, antes que el observador.
+    restoreAnchor(doc);
+    const top = scroller.scrollTop;
+    const height = scroller.clientHeight;
+    const loaded = sectionList(doc);
+    const current = loaded.find((section) => section.offsetTop + section.offsetHeight > top + 1) ?? loaded.at(-1);
+    if (current) {
+      const size = Math.max(current.offsetHeight, 1);
+      chapter = sectionSpine(current);
+      scrollTopFraction = Math.min(1, Math.max(0, (top - current.offsetTop) / size));
+      scrollEndFraction = Math.min(1, Math.max(0, (top + height - current.offsetTop) / size));
+      scrollTocIndex = visibleTocEntry(current, height);
+    }
+    scrollAtStart = top <= 0 && loaded.length > 0 && sectionSpine(loaded[0]) === 0;
+    scrollAtEnd =
+      top + height >= scroller.scrollHeight - 2 &&
+      loaded.length > 0 &&
+      sectionSpine(loaded[loaded.length - 1]) === spine.length - 1;
+    captureAnchor(doc);
+    void ensureWindow();
+  }
+
+  /** Carga capítulos hasta cubrir la precarga por arriba y por abajo, y descarga los lejanos. */
+  async function ensureWindow() {
+    const session = scrollSession;
+    if (windowBusy || !session) return;
+    const { signal } = session;
+    windowBusy = true;
+    let changed = false;
+    try {
+      for (;;) {
+        const doc = frameDoc();
+        const scroller = doc?.scrollingElement;
+        if (!doc || !scroller || signal.aborted) return;
+        const loaded = sectionList(doc);
+        if (loaded.length === 0) return;
+        const first = sectionSpine(loaded[0]);
+        const last = sectionSpine(loaded[loaded.length - 1]);
+        const screen = scroller.clientHeight;
+        const below = scroller.scrollHeight - (scroller.scrollTop + screen);
+        if (below < SCROLL_PRELOAD_SCREENS * screen && last < spine.length - 1) {
+          const section = await buildSection(doc, last + 1, signal);
+          if (signal.aborted) return;
+          doc.body.append(section);
+          observeSection(section);
+          changed = true;
+        } else if (scroller.scrollTop < SCROLL_PRELOAD_SCREENS * screen && first > 0) {
+          const section = await buildSection(doc, first - 1, signal);
+          if (signal.aborted) return;
+          keepInPlace(doc, loaded[0], () => doc.body.insertBefore(section, loaded[0]));
+          observeSection(section);
+          changed = true;
+        } else {
+          if (trimSections(doc, scroller, screen)) changed = true;
+          return;
+        }
+      }
+    } catch (error) {
+      if (!signal.aborted) toasts.show("error", "No se pudo mostrar el capítulo", errorMessage(error));
+    } finally {
+      windowBusy = false;
+      // La ventana cambió: el capítulo y la posición visibles se recalculan una vez más.
+      if (changed && !signal.aborted) scheduleScrollUpdate();
+    }
+  }
+
+  /** Descarga los capítulos alejados de la vista. Devuelve si quitó alguno. */
+  function trimSections(doc: Document, scroller: Element, screen: number): boolean {
+    const keep = SCROLL_KEEP_SCREENS * screen;
+    const loaded = sectionList(doc);
+    const before = loaded.length;
+    while (loaded.length > 1) {
+      const section = loaded[0];
+      if (section.offsetTop + section.offsetHeight >= scroller.scrollTop - keep) break;
+      sectionObserver?.unobserve(section);
+      keepInPlace(doc, loaded[1], () => section.remove());
+      loaded.shift();
+    }
+    while (loaded.length > 1) {
+      const section = loaded[loaded.length - 1];
+      if (section.offsetTop <= scroller.scrollTop + screen + keep) break;
+      sectionObserver?.unobserve(section);
+      section.remove();
+      loaded.pop();
+    }
+    return loaded.length !== before;
+  }
+
   // ---------- Navegación ----------
+
+  /** Modo continuo: desplaza la vista una fracción de pantalla (negativo, hacia arriba). */
+  function scrollScreens(screens: number, smooth = true) {
+    const scroller = frameDoc()?.scrollingElement;
+    if (!scroller) return;
+    scroller.scrollBy({ top: screens * scroller.clientHeight, behavior: smooth ? "smooth" : "instant" });
+  }
 
   async function next() {
     if (loading) return;
-    if (page < pages - 1) {
+    if (continuous) scrollScreens(0.9);
+    else if (page < pages - 1) {
       page += 1;
       scrollToPage();
     } else if (chapter < spine.length - 1) {
@@ -560,7 +1029,8 @@
 
   async function previous() {
     if (loading) return;
-    if (page > 0) {
+    if (continuous) scrollScreens(-0.9);
+    else if (page > 0) {
       page -= 1;
       scrollToPage();
     } else if (chapter > 0) {
@@ -607,6 +1077,7 @@
   /** Salta al inicio del capítulo siguiente; si no hay más, al final del libro. */
   async function nextChapter() {
     if (loading) return;
+    if (continuous) return jumpChapterScroll(1);
     const target = chapterStarts().find((s) => s.spine > chapter || (s.spine === chapter && s.page > page));
     if (target) await goToStart(target);
     else if (chapter < spine.length - 1 || page < pages - 1) await loadChapter(spine.length - 1, { last: true });
@@ -619,16 +1090,44 @@
    */
   async function previousChapter() {
     if (loading) return;
+    if (continuous) return jumpChapterScroll(-1);
     const target = chapterStarts().findLast((s) => s.spine < chapter || (s.spine === chapter && s.page < page));
     if (target) await goToStart(target);
     else if (chapter > 0 || page > 0) await goToStart({ spine: 0, page: 0, fragment: null });
+  }
+
+  /**
+   * Saltos de capítulo en modo continuo. Los capítulos cargados se comparan por
+   * su posición en la tira; los no cargados están por encima o por debajo de
+   * todos los cargados, según su documento.
+   */
+  async function jumpChapterScroll(direction: 1 | -1) {
+    const doc = frameDoc();
+    const scroller = doc?.scrollingElement;
+    const loaded = doc ? sectionList(doc) : [];
+    if (!doc || !scroller || loaded.length === 0) return;
+    const first = sectionSpine(loaded[0]);
+    const last = sectionSpine(loaded[loaded.length - 1]);
+    const top = scroller.scrollTop;
+    const starts = chapterStarts()
+      .map((start) => ({ ...start, y: targetY(doc, start.spine, start) }))
+      .sort((a, b) => a.spine - b.spine || (a.y ?? a.page) - (b.y ?? b.page));
+    if (direction === 1) {
+      const target = starts.find((s) => s.spine > last || (s.y !== null && s.y > top + 2));
+      if (target) await scrollToTarget(target.spine, { fragment: target.fragment });
+      else if (!scrollAtEnd) await scrollToTarget(spine.length - 1, { last: true });
+    } else {
+      const target = starts.findLast((s) => s.spine < first || (s.y !== null && s.y < top - 2));
+      await scrollToTarget(target?.spine ?? 0, { fragment: target?.fragment });
+    }
   }
 
   async function goToHref(href: string, fragment: string | null) {
     const index = spineIndex.get(href) ?? -1;
     if (index === -1) return;
     panel = null;
-    if (index === chapter && !loading) {
+    if (continuous) await scrollToTarget(index, { fragment });
+    else if (index === chapter && !loading) {
       page = fragment ? pageOfFragment(fragment) : 0;
       scrollToPage();
     } else {
@@ -659,20 +1158,27 @@
   function attachHandlers(doc: Document) {
     doc.addEventListener("keydown", onKeydown);
     doc.addEventListener("mousemove", showChrome);
+    doc.addEventListener("scroll", () => continuous && scheduleScrollUpdate(), { passive: true });
     doc.addEventListener(
       "load",
       (event) => {
-        // Las imágenes cambian el tamaño del contenido: se repagina al cargarlas.
+        // Las imágenes cambian el tamaño del contenido: se repagina al cargarlas
+        // o, en modo continuo, se mantiene la vista en el mismo punto del texto.
         // Otros elementos (como <style>) también emiten `load` y no deben hacerlo.
         const target = event.target;
-        if (target instanceof Element && (target.localName === "img" || target.localName === "image"))
-          scheduleRelayout();
+        if (!(target instanceof Element) || (target.localName !== "img" && target.localName !== "image")) return;
+        if (continuous) {
+          restoreAnchor(doc);
+          scheduleScrollUpdate();
+        } else scheduleRelayout();
       },
       true,
     );
     doc.addEventListener(
       "wheel",
       (event) => {
+        // En modo continuo la rueda desplaza el texto de forma nativa.
+        if (continuous) return;
         event.preventDefault();
         if (wheelLocked || Math.abs(event.deltaY) < 4) return;
         wheelLocked = true;
@@ -690,11 +1196,194 @@
       }
       if (doc.getSelection()?.toString()) return;
       const x = event.clientX / pageWidth();
-      if (x < 0.25) void previous();
+      if (continuous) toggleChrome();
+      else if (x < 0.25) void previous();
       else if (x > 0.75) void next();
       else toggleChrome();
     });
   }
+
+  // ---------- Barra de páginas ----------
+
+  /** Pasos de la barra mientras no se conoce la paginación del libro (posición por tamaño). */
+  const SLIDER_STEPS = 1000;
+  /** Ancho de la vista previa sobre la barra, en px. */
+  const PEEK_WIDTH = 240;
+  /** Mínimo entre actualizaciones de la vista previa al mover el puntero. */
+  const PEEK_INTERVAL_MS = 80;
+  /** Diámetro del tirador de la barra (debe coincidir con el CSS). */
+  const SLIDER_THUMB = 16;
+  /** La vista previa oculta libera su capítulo pasado este tiempo. */
+  const PEEK_RELEASE_MS = 3000;
+
+  /** Punto del libro: documento, página en él (si se conoce la paginación) y fracción del documento. */
+  type BookPoint = { spine: number; page: number | null; fraction: number };
+
+  /** Con la paginación calculada la barra va por páginas; si no, por fracción del libro según el tamaño. */
+  const sliderMax = $derived(offsets ? Math.max(0, offsets[offsets.length - 1] - 1) : SLIDER_STEPS);
+  const sliderPosition = $derived.by(() => {
+    if (offsets && globalPage !== null) return Math.min(sliderMax, globalPage - 1);
+    const total = sizeOffsets[sizeOffsets.length - 1];
+    if (!total) return 0;
+    const size = sizeOffsets[chapter + 1] - sizeOffsets[chapter];
+    return Math.round(((sizeOffsets[chapter] + position * size) / total) * SLIDER_STEPS);
+  });
+  /** Valor de la barra mientras se arrastra (aún no se ha navegado). */
+  let dragValue = $state<number | null>(null);
+  const sliderValue = $derived(dragValue ?? sliderPosition);
+  let sliderHeld = false;
+
+  /** Último índice con `values[i] <= target` (valores estrictamente crecientes). */
+  function floorIndex(values: readonly number[], target: number): number {
+    let low = 0;
+    let high = values.length - 1;
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2);
+      if (values[mid] <= target) low = mid;
+      else high = mid - 1;
+    }
+    return low;
+  }
+
+  /** Punto del libro que corresponde a un valor de la barra. */
+  function pointAt(value: number): BookPoint {
+    const last = spine.length - 1;
+    if (offsets && pagination) {
+      const index = Math.min(last, floorIndex(offsets, value));
+      const count = Math.max(pagination.chapters[index], 1);
+      const at = Math.min(count - 1, Math.max(0, value - offsets[index]));
+      return { spine: index, page: at, fraction: at / count };
+    }
+    const total = sizeOffsets[sizeOffsets.length - 1];
+    const at = (value / SLIDER_STEPS) * total;
+    const index = Math.min(last, floorIndex(sizeOffsets, at));
+    const size = Math.max(sizeOffsets[index + 1] - sizeOffsets[index], 1);
+    return { spine: index, page: null, fraction: Math.min(1, Math.max(0, (at - sizeOffsets[index]) / size)) };
+  }
+
+  async function goToPoint(point: BookPoint) {
+    if (continuous) await scrollToTarget(point.spine, { position: point.fraction });
+    else if (point.spine === chapter && !loading) {
+      page = Math.min(pages - 1, point.page ?? Math.floor(point.fraction * pages));
+      scrollToPage();
+    } else await loadChapter(point.spine, { position: point.fraction });
+  }
+
+  // Al arrastrar solo se actualiza la vista previa; se navega al soltar (o con
+  // cada pulsación de teclado), sin cargar los capítulos intermedios.
+  function onSliderInput(event: Event) {
+    dragValue = Number((event.currentTarget as HTMLInputElement).value);
+  }
+
+  async function onSliderChange(event: Event) {
+    const value = Number((event.currentTarget as HTMLInputElement).value);
+    dragValue = value;
+    if (!overTrack) hidePeek();
+    await goToPoint(pointAt(value));
+    // Se mantiene el valor hasta llegar, para que el tirador no vuelva atrás un instante.
+    if (dragValue === value) dragValue = null;
+  }
+
+  function endSliderDrag() {
+    if (!sliderHeld) return;
+    sliderHeld = false;
+    if (!overTrack) hidePeek();
+  }
+
+  // ---------- Vista previa sobre la barra ----------
+  //
+  // Es una página real del libro en miniatura: un iframe con el tamaño y el
+  // estilo del lector, reducido con `scale`. Solo carga capítulo al cambiar de
+  // capítulo; dentro del mismo, basta con desplazar la página.
+
+  let track: HTMLDivElement | undefined = $state();
+  let peekFrame: HTMLIFrameElement | undefined = $state();
+  /** Valor de la barra bajo el puntero y posición horizontal del tirador, en px. */
+  let peek = $state<{ value: number; x: number } | null>(null);
+  let overTrack = false;
+  let peekTimer: ReturnType<typeof setTimeout> | undefined;
+  let releaseTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastPeekCommit = 0;
+  /** Documento cargado en la vista previa (−1: ninguno). */
+  let peekSpine = -1;
+  let peekRequest: AbortController | undefined;
+
+  const peekScale = $derived(frameWidth > 0 ? PEEK_WIDTH / frameWidth : 0);
+  const peekLabel = $derived.by(() => {
+    if (!peek) return { place: "", title: "" };
+    const point = pointAt(peek.value);
+    return {
+      place: point.page !== null ? `Página ${peek.value + 1}` : `${Math.round((peek.value / SLIDER_STEPS) * 100)} %`,
+      title: toc[findSection(point.spine, point.page ?? 0)]?.title ?? "",
+    };
+  });
+
+  function onTrackMove(event: PointerEvent) {
+    if (!track || spine.length === 0 || !ready) return;
+    const rect = track.getBoundingClientRect();
+    const usable = Math.max(1, rect.width - SLIDER_THUMB);
+    const raw = Math.min(1, Math.max(0, (event.clientX - rect.left - SLIDER_THUMB / 2) / usable));
+    const value = Math.round(raw * sliderMax);
+    const changed = peek?.value !== value;
+    peek = { value, x: SLIDER_THUMB / 2 + raw * usable };
+    clearTimeout(releaseTimer);
+    if (!changed) return;
+    clearTimeout(peekTimer);
+    peekTimer = setTimeout(() => void renderPeek(), Math.max(0, lastPeekCommit + PEEK_INTERVAL_MS - performance.now()));
+  }
+
+  async function renderPeek() {
+    lastPeekCommit = performance.now();
+    if (!peek || !peekFrame) return;
+    const point = pointAt(peek.value);
+    let doc = peekFrame.contentDocument;
+    if (point.spine !== peekSpine) {
+      peekRequest?.abort();
+      peekRequest = new AbortController();
+      const { signal } = peekRequest;
+      try {
+        await frameReady(() => peekFrame, signal);
+        doc = peekFrame?.contentDocument ?? null;
+        if (!doc || signal.aborted) return;
+        await renderChapter(doc, spine[point.spine], signal);
+        await settle(doc, signal);
+      } catch {
+        return;
+      }
+      if (signal.aborted) return;
+      peekSpine = point.spine;
+      // El puntero pudo pasar a otro capítulo mientras este cargaba.
+      if (peek && pointAt(peek.value).spine !== peekSpine) return void renderPeek();
+    } else if (doc) applyStyle(doc, false);
+    if (!doc || !peek) return;
+    const latest = pointAt(peek.value);
+    const count = countPages(doc);
+    const target = Math.min(count - 1, latest.page ?? Math.floor(latest.fraction * count));
+    const scroller = doc.scrollingElement;
+    if (scroller) scroller.scrollLeft = target * (doc.defaultView?.innerWidth ?? 1);
+  }
+
+  function hidePeek() {
+    clearTimeout(peekTimer);
+    peekRequest?.abort();
+    peek = null;
+    clearTimeout(releaseTimer);
+    releaseTimer = setTimeout(() => {
+      peekFrame?.contentDocument?.body?.replaceChildren();
+      peekSpine = -1;
+    }, PEEK_RELEASE_MS);
+  }
+
+  function onTrackLeave() {
+    overTrack = false;
+    if (!sliderHeld) hidePeek();
+  }
+
+  $effect(() => () => {
+    clearTimeout(peekTimer);
+    clearTimeout(releaseTimer);
+    peekRequest?.abort();
+  });
 
   // ---------- Interfaz ----------
 
@@ -738,14 +1427,21 @@
   }
 
   function onKeydown(event: KeyboardEvent) {
+    // Las flechas sobre la barra de páginas las gestiona la propia barra.
+    if (event.target instanceof HTMLInputElement) return;
     const key = event.key;
     if (event.ctrlKey && key.toLowerCase() === "d") void toggleBookmark();
     else if (event.ctrlKey && key === "ArrowRight") void nextChapter();
     else if (event.ctrlKey && key === "ArrowLeft") void previousChapter();
+    else if (continuous && key === "ArrowDown") scrollScreens(SCROLL_LINE_PX / Math.max(frameHeight, 1), false);
+    else if (continuous && key === "ArrowUp") scrollScreens(-SCROLL_LINE_PX / Math.max(frameHeight, 1), false);
     else if (key === "ArrowRight" || key === "PageDown" || (key === " " && !event.shiftKey)) void next();
     else if (key === "ArrowLeft" || key === "PageUp" || (key === " " && event.shiftKey)) void previous();
-    else if (key === "Home") void loadChapter(0);
-    else if (key === "End") void loadChapter(spine.length - 1, { last: true });
+    else if (key === "Home") void (continuous ? scrollToTarget(0) : loadChapter(0));
+    else if (key === "End")
+      void (continuous
+        ? scrollToTarget(spine.length - 1, { last: true })
+        : loadChapter(spine.length - 1, { last: true }));
     else if (key === "F11") void toggleFullscreen();
     else if (key === "Escape") {
       if (panel) panel = null;
@@ -756,24 +1452,25 @@
 
   // ---------- Marcadores ----------
 
-  const here = $derived({ type: "epub" as const, spine: chapter, position: pages > 1 ? page / pages : 0 });
+  const here = $derived({ type: "epub" as const, spine: chapter, position });
   const marked = $derived(ready && bookmarks.find(here) !== undefined);
 
   async function toggleBookmark() {
     if (!ready) return;
     const place = currentToc?.title ?? `Capítulo ${chapter + 1}`;
-    await bookmarks.toggle(here, percent, `${place} · página ${page + 1}`);
+    await bookmarks.toggle(here, percent, `${place} · página ${chapterPage + 1}`);
   }
 
   async function jumpTo(bookmark: Bookmark) {
     if (bookmark.locator.type !== "epub") return;
     panel = null;
-    const { spine: target, position } = bookmark.locator;
-    if (target === chapter && !loading) {
-      page = Math.min(pages - 1, Math.floor(position * pages + 1e-6));
+    const { spine: target, position: at } = bookmark.locator;
+    if (continuous) await scrollToTarget(target, { position: at });
+    else if (target === chapter && !loading) {
+      page = Math.min(pages - 1, Math.floor(at * pages + 1e-6));
       scrollToPage();
     } else {
-      await loadChapter(target, { position });
+      await loadChapter(target, { position: at });
     }
   }
 
@@ -790,7 +1487,7 @@
   const srcdoc = "<!DOCTYPE html><html><head></head><body></body></html>";
 </script>
 
-<svelte:window onkeydown={onKeydown} />
+<svelte:window onkeydown={onKeydown} onpointerup={endSliderDrag} onpointercancel={endSliderDrag} />
 
 <div
   class="reader theme-{style.theme}"
@@ -940,24 +1637,27 @@
           {/each}
         </div>
       </div>
+
+      <div class="row" role="radiogroup" aria-label="Disposición">
+        <span>Disposición</span>
+        <div class="segmented">
+          {#each LAYOUT_OPTIONS as option (option.value)}
+            <button
+              role="radio"
+              aria-checked={style.layout === option.value}
+              class:selected={style.layout === option.value}
+              title={option.value === "double"
+                ? "Por páginas: dos cuando la ventana es lo bastante ancha"
+                : "Desplazamiento continuo hacia abajo por todo el libro"}
+              onclick={() => epubStyle.update({ layout: option.value })}>{option.label}</button
+            >
+          {/each}
+        </div>
+      </div>
     </div>
   {/if}
 
   <div class="body">
-    {#if showToc}
-      <aside class="toc-side" aria-label="Índice">
-        <h2>Índice</h2>
-        <TocPanel
-          items={tocItems}
-          current={currentTocIndex}
-          onselect={(index) => void goToHref(toc[index].href, toc[index].fragment)}
-        />
-        {#if pagination === null}
-          <p class="note">Calculando páginas…</p>
-        {/if}
-      </aside>
-    {/if}
-
     <div class="page-area">
       <iframe
         bind:this={frame}
@@ -982,6 +1682,20 @@
         <div class="status"><span class="spinner" aria-hidden="true"></span></div>
       {/if}
     </div>
+
+    {#if showToc}
+      <aside class="toc-side" aria-label="Índice">
+        <h2>Índice</h2>
+        <TocPanel
+          items={tocItems}
+          current={currentTocIndex}
+          onselect={(index) => void goToHref(toc[index].href, toc[index].fragment)}
+        />
+        {#if pagination === null}
+          <p class="note">Calculando páginas…</p>
+        {/if}
+      </aside>
+    {/if}
   </div>
 
   <div
@@ -995,29 +1709,86 @@
     <button
       class="tool"
       onclick={previousChapter}
-      disabled={chapter === 0 && page === 0}
+      disabled={atStart}
       aria-label="Capítulo anterior"
       title="Inicio del capítulo o capítulo anterior (Ctrl+←)"
     >
       <span class="icon double" aria-hidden="true">&#xE76B;&#xE76B;</span>
     </button>
-    <button class="tool" onclick={previous} aria-label="Página anterior" title="Página anterior (←)">
+    <button
+      class="tool"
+      onclick={previous}
+      aria-label={continuous ? "Pantalla anterior" : "Página anterior"}
+      title={continuous ? "Subir una pantalla (←)" : "Página anterior (←)"}
+    >
       <span class="icon" aria-hidden="true">&#xE76B;</span>
     </button>
-    <div class="progress" aria-hidden="true"><span style:width="{percent * 100}%"></span></div>
-    <button class="tool" onclick={next} aria-label="Página siguiente" title="Página siguiente (→)">
+    <div
+      class="track"
+      bind:this={track}
+      role="presentation"
+      onpointerenter={() => (overTrack = true)}
+      onpointermove={onTrackMove}
+      onpointerleave={onTrackLeave}
+    >
+      <input
+        type="range"
+        min="0"
+        max={sliderMax}
+        value={sliderValue}
+        disabled={!ready}
+        onpointerdown={() => (sliderHeld = true)}
+        oninput={onSliderInput}
+        onchange={onSliderChange}
+        aria-label="Posición en el libro"
+        aria-valuetext={offsets ? `Página ${sliderValue + 1} de ${sliderMax + 1}` : percentLabel}
+        style:--progress="{sliderMax > 0 ? (sliderValue / sliderMax) * 100 : 100}%"
+      />
+      <!-- Siempre montada (oculta) para no recrear el iframe en cada pasada del puntero. -->
+      <div class="peek" class:visible={peek !== null} style:left="{peek?.x ?? 0}px" aria-hidden="true">
+        <div class="peek-view" style:width="{PEEK_WIDTH}px" style:height="{frameHeight * peekScale}px">
+          <iframe
+            bind:this={peekFrame}
+            title="Vista previa"
+            tabindex="-1"
+            sandbox="allow-same-origin"
+            style:width="{frameWidth}px"
+            style:height="{frameHeight}px"
+            style:transform="scale({peekScale})"
+            {srcdoc}
+          ></iframe>
+        </div>
+        <span class="peek-label" style:max-width="{PEEK_WIDTH}px">
+          <strong>{peekLabel.place}</strong>{#if peekLabel.title}&nbsp;· {peekLabel.title}{/if}
+        </span>
+      </div>
+    </div>
+    <button
+      class="tool"
+      onclick={next}
+      aria-label={continuous ? "Pantalla siguiente" : "Página siguiente"}
+      title={continuous ? "Bajar una pantalla (→)" : "Página siguiente (→)"}
+    >
       <span class="icon" aria-hidden="true">&#xE76C;</span>
     </button>
     <button
       class="tool"
       onclick={nextChapter}
-      disabled={chapter === spine.length - 1 && page === pages - 1}
+      disabled={atEnd}
       aria-label="Capítulo siguiente"
       title="Capítulo siguiente (Ctrl+→)"
     >
       <span class="icon double" aria-hidden="true">&#xE76C;&#xE76C;</span>
     </button>
-    {#if globalPage !== null && totalPages !== null}
+    {#if continuous}
+      <span
+        class="counter"
+        title="En modo continuo, la página es la equivalente con la disposición de una página"
+      >
+        {#if globalPage !== null && totalPages !== null}{globalPage}/{totalPages} ·{/if}
+        {percentLabel}
+      </span>
+    {:else if globalPage !== null && totalPages !== null}
       <span class="counter" title="Página {page + 1} de {pages} en este capítulo">
         {globalPage}/{totalPages} · {percentLabel}
       </span>
@@ -1159,18 +1930,83 @@
     animation: spin 800ms linear infinite;
   }
 
-  .progress {
+  .track {
+    position: relative;
     flex: 1;
-    height: 4px;
-    border-radius: 2px;
-    background: var(--chrome-line);
-    overflow: hidden;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    /* Zona de puntería más alta que los 4 px de la barra. */
+    align-self: stretch;
+    min-height: 24px;
   }
 
-  .progress span {
-    display: block;
-    height: 100%;
-    background: var(--accent);
+  .track input[type="range"] {
+    flex: 1;
+    height: 4px;
+    appearance: none;
+    border-radius: 2px;
+    background: linear-gradient(90deg, var(--accent) var(--progress), var(--chrome-line) var(--progress));
+    outline-offset: 6px;
+  }
+
+  .track input[type="range"]::-webkit-slider-thumb {
+    appearance: none;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: var(--page-bg);
+    border: 4px solid var(--accent);
+  }
+
+  .track input[type="range"]:disabled {
+    opacity: 0.5;
+  }
+
+  .peek {
+    position: absolute;
+    bottom: calc(100% + 10px);
+    z-index: 5;
+    transform: translateX(-50%);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    padding: 4px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--chrome-line);
+    background: var(--chrome-bg);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
+    pointer-events: none;
+    visibility: hidden;
+  }
+
+  .peek.visible {
+    visibility: visible;
+  }
+
+  .peek-view {
+    overflow: hidden;
+    background: var(--page-bg);
+  }
+
+  .peek-view iframe {
+    transform-origin: 0 0;
+    pointer-events: none;
+  }
+
+  .peek-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    color: var(--chrome-muted);
+  }
+
+  .peek-label strong {
+    color: var(--page-fg);
+    font-weight: 600;
   }
 
   .counter {
@@ -1205,7 +2041,8 @@
     font-weight: 600;
   }
 
-  /* Índice lateral (opcional) y página en fila: el índice no tapa el texto. */
+  /* Página e índice lateral (opcional) a la derecha, junto a los botones de la
+     barra: el índice no tapa el texto. */
   .body {
     flex: 1;
     min-height: 0;
@@ -1217,7 +2054,7 @@
     min-width: 0;
     overflow-y: auto;
     padding: 12px 8px;
-    border-right: 1px solid var(--chrome-line);
+    border-left: 1px solid var(--chrome-line);
     background: var(--chrome-bg);
     --panel-hover: var(--chrome-hover);
     --panel-line: var(--chrome-line);

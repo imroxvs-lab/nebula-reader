@@ -1,11 +1,15 @@
 // Preferencias tipográficas del lector EPUB, persistidas en la biblioteca.
 import { api } from "#lib/api.ts";
-import type { EpubFont, EpubStyle, EpubTheme } from "#lib/types.ts";
+import type { EpubFont, EpubLayout, EpubStyle, EpubTheme } from "#lib/types.ts";
 
 const SETTING_KEY = "epubStyle";
 
 export const FONT_SIZE = { min: 80, max: 200, step: 10 } as const;
 export const LINE_HEIGHT = { min: 1.2, max: 2.0, step: 0.1 } as const;
+export const LAYOUT_OPTIONS = [
+  { value: "double", label: "Dos páginas" },
+  { value: "scroll", label: "Continuo" },
+] as const;
 export const MARGINS = [
   { value: 24, label: "Estrecho" },
   { value: 56, label: "Normal" },
@@ -18,10 +22,12 @@ const DEFAULT_STYLE: EpubStyle = {
   fontSize: 100,
   lineHeight: 1.5,
   margin: 56,
+  layout: "double",
 };
 
 const THEMES: readonly EpubTheme[] = ["paper", "sepia", "dark"];
 const FONTS: readonly EpubFont[] = ["original", "serif", "sans"];
+const LAYOUTS: readonly EpubLayout[] = ["double", "scroll"];
 
 function clamp(value: unknown, min: number, max: number, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value)
@@ -40,6 +46,7 @@ function parse(raw: string | null): EpubStyle {
       fontSize: clamp(value.fontSize, FONT_SIZE.min, FONT_SIZE.max, DEFAULT_STYLE.fontSize),
       lineHeight: clamp(value.lineHeight, LINE_HEIGHT.min, LINE_HEIGHT.max, DEFAULT_STYLE.lineHeight),
       margin: clamp(value.margin, 0, 200, DEFAULT_STYLE.margin),
+      layout: LAYOUTS.includes(value.layout as EpubLayout) ? (value.layout as EpubLayout) : DEFAULT_STYLE.layout,
     };
   } catch {
     return { ...DEFAULT_STYLE };

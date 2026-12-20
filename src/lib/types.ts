@@ -180,6 +180,11 @@ export type FitMode = "page" | "width" | "original";
 
 export type EpubTheme = "paper" | "sepia" | "dark";
 export type EpubFont = "original" | "serif" | "sans";
+/**
+ * Disposición del texto: por páginas (dos si la ventana es lo bastante ancha)
+ * o desplazamiento vertical continuo por todo el libro.
+ */
+export type EpubLayout = "double" | "scroll";
 
 export interface EpubStyle {
   theme: EpubTheme;
@@ -190,4 +195,5 @@ export interface EpubStyle {
   lineHeight: number;
   /** Margen lateral en píxeles. */
   margin: number;
+  layout: EpubLayout;
 }

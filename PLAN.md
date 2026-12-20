@@ -230,6 +230,24 @@ Objetivo: un índice navegable en los PDF y el número de página junto a cada s
 - [x] Revisión del usuario
 - [x] Tag `v1.2.0`
 
+## Fase 10 — Disposiciones del EPUB e índice a la derecha
+
+Objetivo: elegir en el EPUB entre lectura por páginas y desplazamiento continuo por todo el libro, y llevar el índice lateral a la derecha, junto a los botones de la barra.
+
+### Tareas
+- [x] 10.1 Índice lateral a la derecha en EPUB y PDF
+- [x] 10.2 Disposición del EPUB en el panel «Aspecto» (`epubStyle.layout`): «Dos páginas» (el comportamiento de siempre, por defecto: dos columnas desde 1000 px y una en ventanas estrechas) y «Continuo». Hubo también una opción «Una página» (centrada, con ancho máximo); el usuario la descartó al probarla
+- [x] 10.3 Modo continuo: todo el libro como una tira que se desplaza hacia abajo, cargando y descargando capítulos alrededor de la vista
+- [x] 10.4 Modo continuo: índice con las páginas paginadas con una columna, sección actual según la posición real de los títulos, saltos de capítulo, marcadores, Inicio/Fin y progreso guardado
+- [x] 10.5 Barra de páginas del EPUB desplazable, como la del PDF, con vista previa de la página bajo el puntero (miniatura real y sección)
+
+### Validación
+- [x] Checks automáticos en verde
+- [x] Prueba automatizada en la app (EPUB real de 20 documentos con imágenes, caché vacía): 400 desplazamientos sin saltos de la vista; saltos del índice que dejan el título arriba; saltos de capítulo, Inicio/Fin y cambio de disposición sin perder la posición
+- [x] Barra de páginas: vista previa con el texto de la página señalada; al soltar, salto a la página exacta en modo paginado y continuo
+- [ ] Revisión del usuario
+- [ ] Tag
+
 ---
 
 ## Métricas de rendimiento
@@ -361,3 +379,12 @@ En una sesión continua con diagnóstico de WebView2, se midió desde la orden d
     - la etiqueta de los marcadores EPUB sigue guardando «página N» del capítulo;
     - si una imagen tarda más de 1,5 s, el recuento de su capítulo puede quedar corto hasta que se visita;
     - sin medir el tiempo de cálculo en un EPUB grande, la RAM del iframe de medición ni el efecto de las optimizaciones del EPUB.
+- Fase 10:
+  - **Término**: el usuario pidió un «modo historia cartón»; en los lectores de libros se llama desplazamiento continuo (*scroll mode*). En cómics equivale al webtoon, que ya existía.
+  - **Disposición** (`epubStyle.layout`: `double`, `scroll`): se guarda con el resto del estilo; la validación en Rust ya aceptaba cualquier objeto y la interfaz convierte cualquier otro valor (como el `single` de la opción descartada) en `double`. La lectura por páginas es la de siempre: dos columnas desde 1000 px de ancho y una a ancho completo en ventanas estrechas. La tira del modo continuo se centra con un ancho máximo de 46 `rem`, que escala con el tamaño de letra.
+  - **Modo continuo**: cada documento del spine es una `<section>` dentro del mismo `<body>` del iframe. Se cargan capítulos hasta tener 2 pantallas de texto por encima y por debajo, y se descargan los que quedan a más de 4 (más que la precarga, para no cargar y descargar en bucle). Como en la tira conviven carpetas distintas y no puede haber un `<base>` por capítulo, las rutas del capítulo se vuelven absolutas (también `srcset`, `xlink:href` y las `url()` de sus `<style>`); las hojas de estilo se añaden una sola vez. Las clases y estilos del `<body>` de cada capítulo pasan a su sección.
+  - **Posición estable**: el anclaje nativo de Chromium está desactivado (`overflow-anchor: none`) y se compensa a mano. Al añadir o quitar capítulos por encima se mide el primer capítulo que se queda. Para los cambios de altura posteriores (imágenes, fuentes) hay un ancla (elemento visible en lo alto y desplazamiento con el que se tomó) y un `ResizeObserver` por capítulo; si el desplazamiento no cambió, el contenido se movió solo y se compensa. **Fallo encontrado en la prueba**: Chromium recoloca el texto en cuanto conoce el tamaño de una imagen, antes de su evento `load`, y la actualización de cada fotograma (que llega antes que el observador) tomaba el ancla ya desplazada: un salto del índice quedaba 2262 px por encima del capítulo. La actualización corrige primero y después toma el ancla.
+  - **Números de página**: por decisión del usuario, el índice y el pie muestran las páginas paginadas con una columna (la medición en segundo plano no cambia). La sección actual se calcula con la posición real de los títulos (el primer cuarto de la vista), no con la página equivalente, que podía dar una subsección de la misma página.
+  - **Medido en la app** (compilación de desarrollo con depuración, así que los totales son mayores que en release): el renderizador ocupa lo mismo en continuo que en una página (134 frente a 133 MiB) y la ventana de capítulos se queda en 1–6 documentos.
+  - **Barra de páginas** (10.5): un `input range` como el del PDF. Con la paginación calculada va por páginas del libro; mientras se calcula, por fracción del libro según el tamaño de los documentos. Al arrastrar solo cambia la vista previa; se navega al soltar (o con cada pulsación de teclado), para no cargar los capítulos intermedios. La vista previa es la página real en miniatura: un iframe con el tamaño y estilo del lector, escalado a 240 px de ancho, que solo carga un documento al cambiar de capítulo (dentro del mismo, desplaza la página) y como mucho cada 80 ms; libera el capítulo 3 s después de ocultarse. Debajo, la página y la sección. **Fallo encontrado en la prueba**: en modo continuo, saltar al inicio de una página mostraba la anterior, porque el desplazamiento es un número entero de píxeles y la fracción quedaba un pelo por debajo; se calcula con una tolerancia del 1 % de página.
+  - **Pendiente o limitado**: las hojas de estilo de los capítulos se acumulan en el documento continuo mientras se lee (no se quitan al descargar el capítulo); RAM no medida en release.
