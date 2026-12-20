@@ -230,7 +230,7 @@ Objetivo: un índice navegable en los PDF y el número de página junto a cada s
 - [x] Revisión del usuario
 - [x] Tag `v1.2.0`
 
-## Fase 10 — Disposiciones del EPUB e índice a la derecha
+## Fase 10 — Disposiciones del EPUB e índice a la derecha (v1.3.0) ✅
 
 Objetivo: elegir en el EPUB entre lectura por páginas y desplazamiento continuo por todo el libro, y llevar el índice lateral a la derecha, junto a los botones de la barra.
 
@@ -245,8 +245,8 @@ Objetivo: elegir en el EPUB entre lectura por páginas y desplazamiento continuo
 - [x] Checks automáticos en verde
 - [x] Prueba automatizada en la app (EPUB real de 20 documentos con imágenes, caché vacía): 400 desplazamientos sin saltos de la vista; saltos del índice que dejan el título arriba; saltos de capítulo, Inicio/Fin y cambio de disposición sin perder la posición
 - [x] Barra de páginas: vista previa con el texto de la página señalada; al soltar, salto a la página exacta en modo paginado y continuo
-- [ ] Revisión del usuario
-- [ ] Tag
+- [x] Revisión del usuario
+- [x] Tag `v1.3.0`
 
 ---
 
