@@ -182,43 +182,50 @@ impl Library {
     /// [`CoreError::Db`] si SQLite falla.
     pub fn list(&self, query: &LibraryQuery) -> CoreResult<Vec<Book>> {
         let pattern = query.search_term().map(like_pattern);
-        // `status` es el alias de la columna calculada en BOOK_SELECT.
-        let sql = format!(
-            "{BOOK_SELECT}
-             WHERE (?1 IS NULL
-                    OR title LIKE ?1 ESCAPE '\\'
-                    OR author LIKE ?1 ESCAPE '\\'
-                    OR series LIKE ?1 ESCAPE '\\')
-               AND {kind}
-               AND (?3 IS NULL OR status = ?3)
-               AND (?4 IS NULL OR author = ?4 COLLATE NOCASE)
-               AND (?5 IS NULL OR series = ?5 COLLATE NOCASE)
-               AND (?6 IS NULL OR EXISTS (
-                    SELECT 1 FROM collection_books cb
-                    WHERE cb.book_id = b.id AND cb.collection_id = ?6))
-             ORDER BY {order}
-             LIMIT coalesce(?2, -1)", // En SQLite, LIMIT -1 = sin límite.
-            kind = kind_clause(query.kind),
-            order = order_clause(query.sort),
-        );
+        let author = query
+            .author
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let series = query
+            .series
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        // Los predicados «? IS NULL OR …» impiden buscar por los índices de
+        // autor, serie y colección. Solo se interpolan fragmentos SQL fijos.
+        let mut sql = format!("{BOOK_SELECT} WHERE {}", kind_clause(query.kind));
+        if pattern.is_some() {
+            sql.push_str(" AND (title LIKE ?1 ESCAPE '\\' OR author LIKE ?1 ESCAPE '\\' OR series LIKE ?1 ESCAPE '\\')");
+        }
+        if query.status.is_some() {
+            sql.push_str(" AND status = ?2");
+        }
+        if author.is_some() {
+            sql.push_str(" AND author = ?3 COLLATE NOCASE");
+        }
+        if series.is_some() {
+            sql.push_str(" AND series = ?4 COLLATE NOCASE");
+        }
+        if query.collection.is_some() {
+            sql.push_str(
+                " AND b.id IN (SELECT book_id FROM collection_books WHERE collection_id = ?5)",
+            );
+        }
+        sql.push_str(" ORDER BY ");
+        sql.push_str(order_clause(query.sort));
+        // El parámetro ?6 mantiene fija la numeración incluso sin filtros.
+        sql.push_str(" LIMIT coalesce(?6, -1)");
         let mut stmt = self.conn.prepare_cached(&sql)?;
         let books = stmt
             .query_map(
                 params![
                     pattern,
-                    query.limit,
                     query.status.map(ReadStatus::as_str),
-                    query
-                        .author
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|a| !a.is_empty()),
-                    query
-                        .series
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty()),
+                    author,
+                    series,
                     query.collection.map(CollectionId::get),
+                    query.limit,
                 ],
                 book_from_row,
             )?
@@ -231,8 +238,10 @@ impl Library {
     /// # Errors
     /// [`CoreError::Db`] si SQLite falla.
     pub fn count(&self) -> CoreResult<u64> {
-        let stats = self.stats()?;
-        Ok(stats.books + stats.comics)
+        let total: i64 = self
+            .conn
+            .query_row("SELECT count(*) FROM books", [], |row| row.get(0))?;
+        Ok(u64::try_from(total).unwrap_or_default())
     }
 
     /// Recuento de la biblioteca por categoría.
@@ -241,15 +250,15 @@ impl Library {
     /// [`CoreError::Db`] si SQLite falla.
     pub fn stats(&self) -> CoreResult<LibraryStats> {
         let sql = format!(
-            "SELECT coalesce(sum({comic}), 0), coalesce(sum(NOT {comic}), 0) FROM books",
+            "SELECT count(*) FILTER (WHERE {comic}), count(*) FROM books",
             comic = kind_clause(Some(BookKind::Comic)),
         );
-        let (comics, books): (i64, i64) = self
+        let (comics, total): (i64, i64) = self
             .conn
             .prepare_cached(&sql)?
             .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         Ok(LibraryStats {
-            books: u64::try_from(books).unwrap_or_default(),
+            books: u64::try_from(total - comics).unwrap_or_default(),
             comics: u64::try_from(comics).unwrap_or_default(),
         })
     }
@@ -438,6 +447,24 @@ impl Library {
         Ok(())
     }
 
+    /// Registra la portada y el número de páginas en una sola escritura.
+    ///
+    /// # Errors
+    /// - [`CoreError::NotFound`] si no existe.
+    /// - [`CoreError::Db`] si SQLite falla.
+    pub fn mark_cover_ready(&self, id: BookId, page_count: u32) -> CoreResult<()> {
+        let updated = self
+            .conn
+            .prepare_cached(
+                "UPDATE books SET page_count = ?2, cover_status = 'ready' WHERE id = ?1",
+            )?
+            .execute(params![id.get(), page_count])?;
+        if updated == 0 {
+            return Err(CoreError::NotFound(id));
+        }
+        Ok(())
+    }
+
     /// Actualiza el estado de la miniatura de portada.
     ///
     /// # Errors
@@ -594,9 +621,7 @@ const fn order_clause(sort: SortBy) -> &'static str {
     match sort {
         SortBy::Title => "title COLLATE NOCASE ASC, id ASC",
         SortBy::AddedAt => "added_at DESC, id DESC",
-        SortBy::LastOpened => {
-            "last_opened_at IS NULL ASC, last_opened_at DESC, added_at DESC, id DESC"
-        }
+        SortBy::LastOpened => "last_opened_at DESC, added_at DESC, id DESC",
         SortBy::Author => {
             "author IS NULL ASC, author COLLATE NOCASE ASC, title COLLATE NOCASE ASC, id ASC"
         }
@@ -1184,6 +1209,55 @@ mod tests {
                 2
             )
         );
+    }
+
+    #[test]
+    fn indexed_filters_combine_with_search_status_and_limit() -> CoreResult<()> {
+        let lib = library();
+        let at = Timestamp::from_unix_seconds(1);
+        let collection = lib.create_collection("Autores", at)?;
+        let mut ids = Vec::new();
+        for path in ["a.epub", "b.epub", "c.epub"] {
+            let Ok(InsertOutcome::Inserted(id)) = lib.insert(&with_meta(path, "Ana", "Saga"), at)
+            else {
+                panic!("inserción de {path}");
+            };
+            ids.push(id);
+        }
+        lib.add_to_collection(collection.id, &ids[..2], at)?;
+        let mut query = LibraryQuery {
+            search: Some("ag".into()),
+            kind: Some(BookKind::Book),
+            status: Some(ReadStatus::Unread),
+            author: Some(" ANA ".into()),
+            series: Some(" saga ".into()),
+            collection: Some(collection.id),
+            limit: Some(1),
+            ..LibraryQuery::default()
+        };
+        assert_eq!(titles(&list(&lib, &query)), ["b"]);
+        query.author = Some("   ".into());
+        query.series = None;
+        query.limit = None;
+        assert_eq!(titles(&list(&lib, &query)), ["b", "a"]);
+        Ok(())
+    }
+
+    #[test]
+    fn cover_and_page_count_are_recorded_together() -> CoreResult<()> {
+        let lib = library();
+        let id = insert(&lib, "C:/a.pdf", 1);
+        lib.mark_cover_ready(id, 12)?;
+        let book = lib.get(id)?;
+        assert_eq!(
+            (book.cover, book.page_count),
+            (CoverStatus::Ready, Some(12))
+        );
+        assert!(matches!(
+            lib.mark_cover_ready(BookId::new(999), 12),
+            Err(CoreError::NotFound(_))
+        ));
+        Ok(())
     }
 
     #[test]

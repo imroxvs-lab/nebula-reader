@@ -37,8 +37,8 @@
   let status = $state<ReadStatus | null>(null);
   let author = $state("");
   let series = $state("");
-  let facets = $state<LibraryFacets>({ authors: [], series: [] });
-  let books = $state<Book[]>([]);
+  let facets = $state.raw<LibraryFacets>({ authors: [], series: [] });
+  let books = $state.raw<Book[]>([]);
   let loaded = $state(false);
   let renaming = $state(false);
 

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
+  import { SvelteSet } from "svelte/reactivity";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { api, errorMessage, pageUrl, pdfUrl } from "#lib/api.ts";
   import { BookmarkList } from "#lib/stores/bookmarks.svelte.ts";
@@ -7,6 +8,7 @@
   import { prefs } from "#lib/stores/prefs.svelte.ts";
   import { nav } from "#lib/stores/nav.svelte.ts";
   import { toasts } from "#lib/stores/toasts.svelte.ts";
+  import { tocLookup } from "#lib/toc.ts";
   import type {
     Book,
     Bookmark,
@@ -72,7 +74,7 @@
 
   type Size = { width: number; height: number };
 
-  let opened = $state<OpenedBook | null>(null);
+  let opened = $state.raw<OpenedBook | null>(null);
   let index = $state(0);
   let fit = $state<FitMode>("page");
   let zoom = $state(1);
@@ -87,6 +89,8 @@
   let viewerHeight = $state(0);
   /** Dimensiones reales de las páginas ya cargadas (en PDF, normalizadas al ancho base). */
   let sizes = $state<Record<number, Size>>({});
+  let lastSizedPage = $state(-1);
+  const widePages = new SvelteSet<number>();
   /** Estado de carga de las imágenes mostradas. */
   let loaded = $state<Record<string, boolean>>({});
   let failed = $state<Record<number, boolean>>({});
@@ -115,8 +119,8 @@
       const ratio = opened.content.aspectRatio;
       return Number.isFinite(ratio) && ratio > 0 ? ratio : Math.SQRT2;
     }
-    const known = Object.values(sizes);
-    return known.length > 0 ? known[known.length - 1].height / known[known.length - 1].width : COMIC_RATIO;
+    const last = sizes[lastSizedPage];
+    return last ? last.height / last.width : COMIC_RATIO;
   });
 
   function sizeOf(page: number): Size {
@@ -124,21 +128,16 @@
     return sizes[page] ?? { width: base, height: base * fallbackRatio };
   }
 
-  function isWide(page: number): boolean {
-    const size = sizes[page];
-    return size !== undefined && size.width > size.height;
-  }
-
   /**
    * Agrupación en pliegos para la doble página: la portada va sola, las
    * páginas apaisadas (dobles escaneadas) también, y el resto de dos en dos.
-   * Se recalcula cuando se conocen nuevas dimensiones.
+   * Solo cambia cuando cambia el conjunto de páginas apaisadas.
    */
   const spreads = $derived.by(() => {
     const result: number[][] = [];
     let page = 0;
     while (page < pageCount) {
-      if (page === 0 || isWide(page) || page + 1 >= pageCount || isWide(page + 1)) {
+      if (page === 0 || widePages.has(page) || page + 1 >= pageCount || widePages.has(page + 1)) {
         result.push([page]);
         page += 1;
       } else {
@@ -149,9 +148,14 @@
     return result;
   });
 
-  const spreadIndex = $derived(
-    layout === "double" ? Math.max(0, spreads.findIndex((spread) => spread.includes(index))) : -1,
-  );
+  const spreadByPage = $derived.by(() => {
+    const result = new Uint32Array(pageCount);
+    spreads.forEach((spread, position) => {
+      for (const page of spread) result[page] = position;
+    });
+    return result;
+  });
+  const spreadIndex = $derived(layout === "double" ? (spreadByPage[index] ?? 0) : -1);
 
   /** Páginas mostradas ahora, en orden de lectura. */
   const visiblePages = $derived(
@@ -214,6 +218,9 @@
       layout === "webtoon" && viewer !== undefined && (webtoonOffsets[page + 1] ?? 0) <= viewer.scrollTop;
     const before = above ? webtoonOffsets[page + 1] - webtoonOffsets[page] : 0;
     sizes[page] = size;
+    lastSizedPage = Math.max(lastSizedPage, page);
+    if (size.width > size.height) widePages.add(page);
+    else widePages.delete(page);
     if (above) {
       const delta = Math.round((webtoonWidth * size.height) / size.width) - before;
       void tick().then(() => viewer?.scrollBy({ top: delta }));
@@ -325,36 +332,47 @@
 
   // ---------- Precarga (modos de página) ----------
 
-  let preloaded: HTMLImageElement[] = [];
-  $effect(() => {
-    if (!opened || layout === "webtoon" || scrubbing) return;
+  const preloadTargets = $derived.by(() => {
+    const targets = new Map<string, number>();
+    if (!opened || layout === "webtoon" || scrubbing) return targets;
     const first = visiblePages[0];
     const last = visiblePages[visiblePages.length - 1];
     const width = displaySizes[0]?.width ?? 0;
-    const images: HTMLImageElement[] = [];
     const ahead = layout === "double" ? PRELOAD_AHEAD * 2 : PRELOAD_AHEAD;
     for (let page = first - PRELOAD_BEHIND; page <= last + ahead; page++) {
       if (visiblePages.includes(page) || page < 0 || page >= pageCount) continue;
       if (isPdf && width === 0) continue;
+      targets.set(urlFor(page, width), page);
+    }
+    return targets;
+  });
+
+  // Las páginas comunes a dos ventanas de precarga conservan la petición en curso.
+  const preloaded = new Map<string, HTMLImageElement>();
+  function updatePreload(targets: Map<string, number>) {
+    for (const [url, image] of preloaded) {
+      if (targets.has(url)) continue;
+      image.onload = null;
+      image.onerror = null;
+      image.removeAttribute("src");
+      preloaded.delete(url);
+    }
+    for (const [url, page] of targets) {
+      if (preloaded.has(url)) continue;
       const image = new Image();
       image.decoding = "async";
-      const target = page;
-      // Conocer antes las dimensiones permite agrupar bien los pliegos.
-      const url = urlFor(page, width);
       image.onload = () => {
         markReady(url);
-        untrack(() => rememberSize(target, image));
+        rememberSize(page, image);
       };
+      image.onerror = () => preloaded.delete(url);
+      preloaded.set(url, image);
       image.src = url;
-      images.push(image);
     }
-    preloaded = images;
-    return () => {
-      for (const image of preloaded) {
-        image.onload = null;
-        image.src = "";
-      }
-    };
+  }
+  $effect(() => updatePreload(preloadTargets));
+  $effect(() => {
+    return () => updatePreload(new Map());
   });
 
   // ---------- PDF: prioridad de render y texto ----------
@@ -444,7 +462,7 @@
   const peekPages = $derived.by(() => {
     if (!peek) return [];
     const page = peek.page;
-    const group = layout === "double" ? (spreads.find((spread) => spread.includes(page)) ?? [page]) : [page];
+    const group = layout === "double" ? (spreads[spreadByPage[page]] ?? [page]) : [page];
     return rtl ? [...group].reverse() : group;
   });
 
@@ -748,13 +766,10 @@
     })),
   );
   /** Última entrada con destino en la página actual o antes. */
-  const currentOutline = $derived.by(() => {
-    let found = -1;
-    outline.forEach((entry, position) => {
-      if (entry.page !== null && entry.page <= index) found = position;
-    });
-    return found;
-  });
+  const findSection = $derived(
+    tocLookup(outline.map(({ page }) => page === null ? null : { spine: 0, page })),
+  );
+  const currentOutline = $derived(findSection(0, index));
   /** Índice lateral abierto: solo lo cierra su botón y empieza cerrado en cada documento. */
   let tocOpen = $state(false);
   const showToc = $derived(tocOpen && outline.length > 0);

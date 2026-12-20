@@ -205,10 +205,33 @@ fn epub3_cover_uses_cover_image_property() {
 fn manifest_entries_outside_root_are_ignored() {
     let dir = tempfile::tempdir().expect("tempdir");
     let book = EpubBook::open(epub3(dir.path())).expect("abrir");
-    assert!(
-        book.manifest
-            .iter()
-            .all(|item| !item.href.contains("fuera"))
+    assert!(book.media_types.keys().all(|href| !href.contains("fuera")));
+}
+
+#[test]
+fn duplicate_manifest_ids_and_paths_keep_first_declaration() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let opf = OPF3.replace(
+        "</manifest>",
+        r#"
+        <item id="c2" href="Text/notas.xhtml" media-type="text/html"/>
+        <item id="alias" href="Text/cap2.xhtml" media-type="text/plain"/>
+        </manifest>"#,
+    );
+    let path = make_epub(
+        dir.path(),
+        &[
+            ("META-INF/container.xml", CONTAINER.as_bytes()),
+            ("OEBPS/content.opf", opf.as_bytes()),
+            ("OEBPS/Text/cap2.xhtml", b"<html/>"),
+            ("OEBPS/Text/notas.xhtml", b"<html/>"),
+        ],
+    );
+    let book = EpubBook::open(path).expect("abrir");
+    assert_eq!(book.spine()[0].href, "OEBPS/Text/cap2.xhtml");
+    assert_eq!(
+        book.media_type(&book.spine()[0].href),
+        "application/xhtml+xml"
     );
 }
 

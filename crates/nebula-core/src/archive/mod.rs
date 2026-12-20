@@ -8,7 +8,7 @@ mod sevenz;
 
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
 
 use zip::ZipArchive;
@@ -201,11 +201,10 @@ impl ComicArchive {
 
         let (backend, entries) = match kind {
             ContainerKind::Zip => {
-                drop(file);
-                let file = File::open(&path).map_err(|e| CoreError::io(&path, e))?;
-                let mut zip = ZipArchive::new(BufReader::new(file))
+                file.rewind().map_err(|e| CoreError::io(&path, e))?;
+                let zip = ZipArchive::new(BufReader::new(file))
                     .map_err(|e| CoreError::archive(&path, &e))?;
-                let entries = list_zip(&mut zip, &path, limits)?;
+                let entries = list_zip(&zip, &path, limits)?;
                 (ArchiveBackend::Zip(zip), entries)
             }
             ContainerKind::Rar => (ArchiveBackend::Rar, rar::list(&path)?),
@@ -409,7 +408,7 @@ fn page_index_in(error: CoreError, index: usize) -> CoreError {
 }
 
 fn list_zip(
-    zip: &mut ZipArchive<BufReader<File>>,
+    zip: &ZipArchive<BufReader<File>>,
     path: &Path,
     limits: ArchiveLimits,
 ) -> CoreResult<Vec<RawEntry>> {
@@ -425,8 +424,9 @@ fn list_zip(
     }
     let mut entries = Vec::with_capacity(zip.len());
     for ordinal in 0..zip.len() {
+        // El directorio central basta para indexar sin saltar a cada página.
         let file = zip
-            .by_index_raw(ordinal)
+            .by_index_data(ordinal)
             .map_err(|e| CoreError::archive(path, &e))?;
         let Ok(name) = file.name() else { continue };
         entries.push(RawEntry {

@@ -58,7 +58,7 @@ pub fn render_cover(image_bytes: &[u8]) -> CoreResult<Vec<u8>> {
         image
     };
     // JPEG no admite transparencia.
-    let rgb = thumbnail.to_rgb8();
+    let rgb = thumbnail.into_rgb8();
 
     let mut output = Vec::new();
     JpegEncoder::new_with_quality(&mut output, JPEG_QUALITY)
@@ -86,10 +86,14 @@ pub fn write_comic_cover(archive: &mut ComicArchive, destination: &Path) -> Core
 /// - [`CoreError::Io`] si no se puede escribir la miniatura.
 pub fn write_cover(image_bytes: &[u8], destination: &Path) -> CoreResult<()> {
     let jpeg = render_cover(image_bytes)?;
-    write_atomically(destination, &jpeg)
+    write_jpeg(destination, &jpeg)
 }
 
-fn write_atomically(destination: &Path, bytes: &[u8]) -> CoreResult<()> {
+/// Guarda de forma atómica una miniatura JPEG ya codificada.
+///
+/// # Errors
+/// [`CoreError::Io`] si no se puede escribir o renombrar el archivo.
+pub fn write_jpeg(destination: &Path, bytes: &[u8]) -> CoreResult<()> {
     if let Some(parent) = destination.parent() {
         std::fs::create_dir_all(parent).map_err(|e| CoreError::io(parent, e))?;
     }
@@ -175,7 +179,7 @@ mod tests {
     fn write_atomically_creates_parent_and_leaves_no_temp_file() {
         let dir = tempfile::tempdir().expect("tempdir");
         let destination = dir.path().join("thumbs").join("1.jpg");
-        write_atomically(&destination, b"x").expect("escribir");
+        write_jpeg(&destination, b"x").expect("escribir");
         assert_eq!(
             (
                 destination.exists(),

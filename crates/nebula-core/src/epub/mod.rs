@@ -7,6 +7,7 @@
 
 pub mod path;
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -88,7 +89,7 @@ pub struct EpubBook {
     path: PathBuf,
     zip: ZipArchive<BufReader<File>>,
     limits: ArchiveLimits,
-    manifest: Vec<ManifestItem>,
+    media_types: HashMap<String, String>,
     spine: Vec<SpineItem>,
     toc: Vec<TocEntry>,
     metadata: EpubMetadata,
@@ -125,17 +126,30 @@ impl EpubBook {
         let opf = read_text(&mut zip, &path, &opf_path)?;
         let package = parse_opf(&opf, &opf_path);
 
+        // Ante identificadores duplicados se conserva la primera declaración.
+        let mut by_id = HashMap::with_capacity(package.manifest.len());
+        for item in &package.manifest {
+            by_id.entry(item.id.as_str()).or_insert(item);
+        }
         let mut spine = Vec::with_capacity(package.spine.len());
         for (idref, linear) in &package.spine {
-            let Some(item) = package.manifest.iter().find(|item| &item.id == idref) else {
+            let Some(item) = by_id.get(idref.as_str()) else {
                 continue;
             };
             if !is_document(&item.media_type) {
                 continue;
             }
-            let Ok(entry) = zip.by_name(&item.href) else {
+            let Some(index) = zip.index_for_name(&item.href) else {
                 continue;
             };
+            let Ok(entry) = zip.by_index_data(index) else {
+                continue;
+            };
+            if entry.encrypted()
+                || !zip::SUPPORTED_COMPRESSION_METHODS.contains(&entry.compression())
+            {
+                continue;
+            }
             spine.push(SpineItem {
                 href: item.href.clone(),
                 size: entry.size(),
@@ -146,19 +160,23 @@ impl EpubBook {
             return Err(invalid(&path, "el orden de lectura está vacío"));
         }
 
-        let mut book = Self {
+        drop(by_id);
+        let cover = package.find_cover();
+        let toc = package.read_toc(&mut zip, &path);
+        let mut media_types = HashMap::with_capacity(package.manifest.len());
+        for item in package.manifest {
+            media_types.entry(item.href).or_insert(item.media_type);
+        }
+        Ok(Self {
             path,
             zip,
             limits,
-            manifest: package.manifest,
+            media_types,
             spine,
-            toc: Vec::new(),
+            toc,
             metadata: package.metadata,
-            cover: None,
-        };
-        book.cover = book.find_cover(package.cover_id.as_deref());
-        book.toc = book.read_toc(package.ncx_id.as_deref());
-        Ok(book)
+            cover,
+        })
     }
 
     /// Ruta del archivo.
@@ -213,14 +231,15 @@ impl EpubBook {
 
     /// Tipo MIME de un recurso: el del manifiesto o, si no figura, por extensión.
     pub fn media_type(&self, href: &str) -> String {
-        self.manifest
-            .iter()
-            .find(|item| item.href == href)
-            .map(|item| item.media_type.clone())
+        self.media_types
+            .get(href)
+            .cloned()
             .unwrap_or_else(|| media_type_from_extension(href).to_owned())
     }
+}
 
-    fn find_cover(&self, cover_id: Option<&str>) -> Option<String> {
+impl Package {
+    fn find_cover(&self) -> Option<String> {
         let is_image = |item: &&ManifestItem| item.media_type.starts_with("image/");
         // EPUB 3: propiedad `cover-image`.
         let epub3 = self.manifest.iter().filter(is_image).find(|item| {
@@ -230,7 +249,7 @@ impl EpubBook {
         });
         // EPUB 2: `<meta name="cover" content="id">`.
         let epub2 = || {
-            cover_id.and_then(|id| {
+            self.cover_id.as_deref().and_then(|id| {
                 self.manifest
                     .iter()
                     .filter(is_image)
@@ -250,16 +269,16 @@ impl EpubBook {
             .map(|item| item.href.clone())
     }
 
-    fn read_toc(&mut self, ncx_id: Option<&str>) -> Vec<TocEntry> {
+    fn read_toc(&self, zip: &mut ZipArchive<BufReader<File>>, path: &Path) -> Vec<TocEntry> {
         let nav = self
             .manifest
             .iter()
             .find(|item| item.properties.split_whitespace().any(|p| p == "nav"))
-            .map(|item| item.href.clone());
+            .map(|item| item.href.as_str());
         if let Some(nav) = nav
-            && let Ok(text) = read_text(&mut self.zip, &self.path, &nav)
+            && let Ok(text) = read_text(zip, path, nav)
         {
-            let toc = parse_nav(&text, &nav);
+            let toc = parse_nav(&text, nav);
             if !toc.is_empty() {
                 return toc;
             }
@@ -269,13 +288,13 @@ impl EpubBook {
             .manifest
             .iter()
             .find(|item| {
-                ncx_id.is_some_and(|id| item.id == id)
+                self.ncx_id.as_deref().is_some_and(|id| item.id == id)
                     || item.media_type == "application/x-dtbncx+xml"
             })
-            .map(|item| item.href.clone());
+            .map(|item| item.href.as_str());
         match ncx {
-            Some(ncx) => read_text(&mut self.zip, &self.path, &ncx)
-                .map(|text| parse_ncx(&text, &ncx))
+            Some(ncx) => read_text(zip, path, ncx)
+                .map(|text| parse_ncx(&text, ncx))
                 .unwrap_or_default(),
             None => Vec::new(),
         }

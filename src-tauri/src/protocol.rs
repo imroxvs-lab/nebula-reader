@@ -16,7 +16,7 @@
 use std::borrow::Cow;
 use std::time::Instant;
 
-use nebula_core::cover::{cover_path, write_comic_cover, write_cover};
+use nebula_core::cover::{cover_path, render_cover, write_jpeg};
 use nebula_core::epub::path as epub_path;
 use nebula_core::{
     BookFormat, BookId, ComicArchive, CoreError, CoverStatus, EpubBook, ImageType, OpenDocument,
@@ -227,9 +227,7 @@ async fn serve_cover(state: &AppState, id: BookId) -> CommandResult<HttpResponse
             if let Ok(bytes) = std::fs::read(&path) {
                 return Ok(image(ImageType::Jpeg, bytes));
             }
-            generate_cover(state, id, &path)?;
-            let bytes = std::fs::read(&path)
-                .map_err(|e| CommandError::from(nebula_core::CoreError::io(&path, e)))?;
+            let bytes = generate_cover(state, id, &path)?;
             Ok(image(ImageType::Jpeg, bytes))
         })
         .await
@@ -244,7 +242,7 @@ async fn read_cover_file(path: &std::path::Path) -> Option<HttpResponse> {
     Some(image(ImageType::Jpeg, bytes))
 }
 
-fn generate_cover(state: &AppState, id: BookId, path: &std::path::Path) -> CommandResult<()> {
+fn generate_cover(state: &AppState, id: BookId, path: &std::path::Path) -> CommandResult<Vec<u8>> {
     let book = state.library_blocking(|lib| lib.get(id))?;
     if book.cover == CoverStatus::Failed {
         return Err(CommandError::new(ErrorCode::NotFound, "sin portada"));
@@ -256,19 +254,18 @@ fn generate_cover(state: &AppState, id: BookId, path: &std::path::Path) -> Comma
         BookFormat::Cbz | BookFormat::Cbr | BookFormat::Cb7 => ComicArchive::open(&book.path)
             .and_then(|mut archive| {
                 let pages = u32::try_from(archive.page_count()).unwrap_or(u32::MAX);
-                write_comic_cover(&mut archive, path).map(|()| pages)
+                let page = archive.read_page(0)?;
+                Ok((pages, render_cover(&page.bytes)?))
             }),
-        BookFormat::Epub => epub_cover(state, id, &book.path, path),
-        BookFormat::Pdf => pdf_cover(state, id, &book.path, path),
+        BookFormat::Epub => epub_cover(state, id, &book.path),
+        BookFormat::Pdf => pdf_cover(state, id, &book.path),
     };
 
     match result {
-        Ok(units) => {
-            state.library_blocking(|lib| {
-                lib.set_page_count(id, units)?;
-                lib.set_cover_status(id, CoverStatus::Ready)
-            })?;
-            Ok(())
+        Ok((units, jpeg)) => {
+            write_jpeg(path, &jpeg)?;
+            state.library_blocking(|lib| lib.mark_cover_ready(id, units))?;
+            Ok(jpeg)
         }
         Err(error) => {
             tracing::warn!(%id, error = %error, "no se pudo generar la portada");
@@ -291,21 +288,17 @@ fn pdf_cover(
     state: &AppState,
     id: BookId,
     book_path: &std::path::Path,
-    destination: &std::path::Path,
-) -> Result<u32, CoreError> {
+) -> Result<(u32, Vec<u8>), CoreError> {
     let engine = state
         .pdf()
         .map_err(|_| CoreError::PdfEngine("no disponible".to_owned()))?;
-    let info = engine.info(book_path)?;
-    if let Ok(metadata) = engine.metadata(book_path)
-        && !metadata.is_empty()
-        && let Err(error) = state.library_blocking(|lib| lib.update_metadata(id, &metadata))
+    let cover = engine.cover(book_path)?;
+    if !cover.metadata.is_empty()
+        && let Err(error) = state.library_blocking(|lib| lib.update_metadata(id, &cover.metadata))
     {
         tracing::warn!(%id, %error, "no se pudieron guardar los metadatos");
     }
-    let page = engine.render(book_path, 0, nebula_core::cover::COVER_WIDTH)?;
-    write_cover(&page.jpeg, destination)?;
-    Ok(info.page_count)
+    Ok((cover.page_count, cover.jpeg))
 }
 
 /// Portada de un EPUB. De paso, completa los metadatos de libros importados
@@ -314,8 +307,7 @@ fn epub_cover(
     state: &AppState,
     id: BookId,
     book_path: &std::path::Path,
-    destination: &std::path::Path,
-) -> Result<u32, CoreError> {
+) -> Result<(u32, Vec<u8>), CoreError> {
     let mut book = EpubBook::open(book_path)?;
     let metadata = metadata::from_epub(&book);
     if !metadata.is_empty()
@@ -327,8 +319,7 @@ fn epub_cover(
     let cover = book
         .read_cover()?
         .ok_or_else(|| CoreError::Image("el libro no declara portada".to_owned()))?;
-    write_cover(&cover, destination)?;
-    Ok(units)
+    Ok((units, render_cover(&cover)?))
 }
 
 fn image(image_type: ImageType, bytes: Vec<u8>) -> HttpResponse {

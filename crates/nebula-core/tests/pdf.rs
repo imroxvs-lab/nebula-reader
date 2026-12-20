@@ -140,6 +140,34 @@ fn info_reports_pages_and_a4_ratio() {
 }
 
 #[test]
+fn cover_includes_metadata_and_bounded_jpeg() {
+    let engine = require_engine!();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = write_pdf(dir.path(), 3);
+    let cover = engine.cover(&path).expect("portada");
+    assert_eq!(cover.page_count, 3);
+    assert_eq!(cover.metadata, engine.metadata(&path).expect("metadatos"));
+    let image =
+        image::load_from_memory_with_format(&cover.jpeg, image::ImageFormat::Jpeg).expect("jpeg");
+    assert_eq!(image.width(), nebula_core::cover::COVER_WIDTH);
+    assert!(image.height() <= nebula_core::cover::COVER_MAX_HEIGHT);
+}
+
+#[test]
+fn cover_constrains_very_tall_pages() {
+    let engine = require_engine!();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = write_pdf(dir.path(), 1);
+    // Conserva las posiciones de los objetos de la tabla xref.
+    let text = std::fs::read_to_string(&path).expect("pdf");
+    std::fs::write(&path, text.replace("595 842", "100 900")).expect("pdf alto");
+    let cover = engine.cover(&path).expect("portada");
+    let image = image::load_from_memory(&cover.jpeg).expect("jpeg");
+    assert_eq!(image.height(), nebula_core::cover::COVER_MAX_HEIGHT);
+    assert!(image.width().abs_diff(image.height() / 9) <= 1);
+}
+
+#[test]
 fn render_produces_jpeg_at_requested_width() {
     let engine = require_engine!();
     let dir = tempfile::tempdir().expect("tempdir");

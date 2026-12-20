@@ -11,9 +11,9 @@ use std::path::{Path, PathBuf};
 use rusqlite::params;
 
 use super::Library;
-use crate::domain::{BookFormat, BookId, RescanReport, Timestamp};
+use crate::domain::{BookFormat, BookId, NewBook, RescanReport, Timestamp};
 use crate::error::{CoreError, CoreResult};
-use crate::import::{ScanOutcome, collect_paths, enrich};
+use crate::import::{collect_paths, enrich};
 
 /// Libro conocido por la biblioteca, para comprobar su archivo.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,11 +31,11 @@ pub struct KnownFile {
 /// Resultado de recorrer el disco, listo para aplicar.
 #[derive(Debug, Clone, Default)]
 pub struct RescanPlan {
-    known: Vec<KnownFile>,
-    /// Para cada libro conocido, si su archivo existe.
-    exists: Vec<bool>,
-    /// Archivos de las carpetas que no están en la biblioteca.
-    candidates: ScanOutcome,
+    report: RescanReport,
+    missing: Vec<BookId>,
+    restored: Vec<BookId>,
+    moved: Vec<(BookId, PathBuf, u64)>,
+    added: Vec<NewBook>,
 }
 
 /// Clave para reconocer un archivo movido: nombre (sin distinguir mayúsculas) y tamaño.
@@ -53,17 +53,44 @@ fn path_key(path: &Path) -> String {
 ///
 /// Solo lee metadatos de los archivos que no estaban en la biblioteca.
 pub fn plan_rescan<P: AsRef<Path>>(known: Vec<KnownFile>, folders: &[P]) -> RescanPlan {
-    let exists = known.iter().map(|book| book.path.is_file()).collect();
-    let known_paths: HashSet<String> = known.iter().map(|book| path_key(&book.path)).collect();
-    let mut candidates = collect_paths(folders);
-    candidates
-        .books
-        .retain(|book| !known_paths.contains(&path_key(&book.path)));
-    RescanPlan {
-        known,
-        exists,
-        candidates,
+    let mut plan = RescanPlan::default();
+    plan.report.checked = known.len();
+    let mut gone = HashMap::new();
+    let mut paths = HashSet::with_capacity(known.len());
+    for book in known {
+        paths.insert(path_key(&book.path));
+        if book.path.is_file() {
+            if book.missing {
+                plan.restored.push(book.id);
+            }
+        } else {
+            if !book.missing {
+                plan.missing.push(book.id);
+            }
+            if let Some(key) = identity(&book.path, book.file_size) {
+                gone.insert(key, book.id);
+            }
+        }
     }
+    let candidates = collect_paths(folders);
+    plan.report.failures = candidates.failures;
+    let mut relocated = HashSet::new();
+    for candidate in candidates.books {
+        if !paths.insert(path_key(&candidate.path)) {
+            continue;
+        }
+        let moved =
+            identity(&candidate.path, candidate.file_size).and_then(|key| gone.remove(&key));
+        if let Some(id) = moved {
+            relocated.insert(id);
+            plan.moved.push((id, candidate.path, candidate.file_size));
+        } else {
+            // Leer los archivos comprimidos antes de adquirir el bloqueo de SQLite.
+            plan.added.push(enrich(candidate));
+        }
+    }
+    plan.missing.retain(|id| !relocated.contains(id));
+    plan
 }
 
 impl Library {
@@ -97,47 +124,26 @@ impl Library {
     /// # Errors
     /// [`CoreError::Db`] si SQLite falla (se deshace todo).
     pub fn apply_rescan(&self, plan: RescanPlan, at: Timestamp) -> CoreResult<RescanReport> {
-        let mut report = RescanReport {
-            checked: plan.known.len(),
-            failures: plan.candidates.failures,
-            ..RescanReport::default()
-        };
+        let mut report = plan.report;
         let tx = self.transaction()?;
-
-        // Libros desaparecidos ahora, indexados por nombre y tamaño.
-        let mut gone: HashMap<(String, u64), BookId> = HashMap::new();
-        for (book, exists) in plan.known.iter().zip(&plan.exists) {
-            match (book.missing, *exists) {
-                (false, false) => report.missing += 1,
-                (true, true) => report.restored += 1,
-                _ => {}
-            }
-            if book.missing == *exists {
-                self.set_missing(book.id, !exists)?;
-            }
-            if !exists && let Some(key) = identity(&book.path, book.file_size) {
-                gone.insert(key, book.id);
-            }
+        for id in plan.missing {
+            self.set_missing(id, true)?;
+            report.missing += 1;
         }
-
-        for candidate in plan.candidates.books {
-            let moved =
-                identity(&candidate.path, candidate.file_size).and_then(|key| gone.remove(&key));
-            match moved {
-                Some(id) => {
-                    self.relocate(id, &candidate.path, candidate.file_size)?;
-                    report.relocated += 1;
-                    // Ya no falta: no cuenta como desaparecido en este informe.
-                    report.missing = report.missing.saturating_sub(1);
-                }
-                None => {
-                    if matches!(
-                        self.insert(&enrich(candidate), at)?,
-                        super::InsertOutcome::Inserted(_)
-                    ) {
-                        report.added += 1;
-                    }
-                }
+        for id in plan.restored {
+            self.set_missing(id, false)?;
+            report.restored += 1;
+        }
+        for (id, path, size) in plan.moved {
+            self.relocate(id, &path, size)?;
+            report.relocated += 1;
+        }
+        for candidate in plan.added {
+            if matches!(
+                self.insert(&candidate, at)?,
+                super::InsertOutcome::Inserted(_)
+            ) {
+                report.added += 1;
             }
         }
         tx.commit()?;
@@ -278,6 +284,23 @@ mod tests {
             ),
             (1, 0, 0, new, Some(0.3), false)
         );
+    }
+
+    #[test]
+    fn previously_missing_move_does_not_hide_new_disappearance() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let old = dir.path().join("old").join("a.cbz");
+        let other = dir.path().join("b.cbz");
+        touch(&old, b"x");
+        touch(&other, b"y");
+        let lib = Library::open_in_memory().expect("biblioteca");
+        import(&lib, dir.path());
+        fs::remove_file(old).expect("borrar");
+        assert_eq!(rescan(&lib, &[]).missing, 1);
+        fs::remove_file(other).expect("borrar");
+        touch(&dir.path().join("a.cbz"), b"x");
+        let report = rescan(&lib, &[dir.path(), dir.path()]);
+        assert_eq!((report.missing, report.relocated, report.added), (1, 1, 0));
     }
 
     #[test]

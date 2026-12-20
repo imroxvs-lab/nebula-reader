@@ -20,6 +20,7 @@ use pdfium_render::prelude::{
 };
 use serde::Serialize;
 
+use crate::cover::{COVER_MAX_HEIGHT, COVER_WIDTH};
 use crate::error::{CoreError, CoreResult};
 use crate::metadata::BookMetadata;
 
@@ -213,6 +214,17 @@ pub struct PdfSummary {
     pub outline: Vec<OutlineEntry>,
 }
 
+/// Datos para la biblioteca obtenidos al renderizar la primera página.
+#[derive(Debug)]
+pub struct PdfCover {
+    /// Número de páginas del documento.
+    pub page_count: u32,
+    /// Título y autor.
+    pub metadata: BookMetadata,
+    /// Miniatura JPEG, limitada a las dimensiones de la caché de portadas.
+    pub jpeg: Vec<u8>,
+}
+
 impl PdfEngine {
     /// Carga PDFium desde una biblioteca concreta (`…/pdfium.dll`).
     ///
@@ -277,6 +289,27 @@ impl PdfEngine {
         })
     }
 
+    /// Lee los metadatos y genera la portada con una sola apertura, sin recorrer el índice.
+    ///
+    /// # Errors
+    /// Errores de apertura, de render o de codificación. [`CoreError::NoPages`]
+    /// si el documento está vacío.
+    pub fn cover(&self, path: &Path) -> CoreResult<PdfCover> {
+        let document = self.open(path)?;
+        let page_count = u32::try_from(document.pages().len()).unwrap_or_default();
+        if page_count == 0 {
+            return Err(CoreError::NoPages(path.to_path_buf()));
+        }
+        let metadata = document_metadata(&document);
+        let first = page(&document, path, 0)?;
+        let raw = Self::render_page(&first, path, COVER_WIDTH, COVER_MAX_HEIGHT)?;
+        Ok(PdfCover {
+            page_count,
+            metadata,
+            jpeg: raw.to_jpeg()?.jpeg,
+        })
+    }
+
     /// Renderiza una página a `width` píxeles de ancho (acotado) como JPEG.
     ///
     /// Equivale a [`render_raw`](Self::render_raw) seguido de [`RawPage::to_jpeg`].
@@ -297,10 +330,19 @@ impl PdfEngine {
         let document = self.open(path)?;
         let page = page(&document, path, index)?;
         let width = width.clamp(MIN_RENDER_WIDTH, MAX_RENDER_WIDTH);
+        Self::render_page(&page, path, width, MAX_RENDER_WIDTH * 4)
+    }
+
+    fn render_page(
+        page: &PdfPage<'_>,
+        path: &Path,
+        width: u32,
+        max_height: u32,
+    ) -> CoreResult<RawPage> {
         let config = PdfRenderConfig::new()
             .set_target_width(i32::try_from(width).unwrap_or(i32::MAX))
             // Acota páginas extremadamente alargadas.
-            .set_maximum_height(i32::try_from(MAX_RENDER_WIDTH * 4).unwrap_or(i32::MAX))
+            .set_maximum_height(i32::try_from(max_height).unwrap_or(i32::MAX))
             .render_form_data(true);
         let bitmap = page
             .render_with_config(&config)

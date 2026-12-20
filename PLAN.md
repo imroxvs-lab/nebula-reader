@@ -41,6 +41,8 @@ Flujo de trabajo **por fases**:
 - `cargo run -p nebula-core --example make_pdf -- <salida.pdf> [páginas]`: PDF de prueba.
 - `cargo run -p nebula-core --example import -- <db> <rutas>`: importación sin interfaz.
 - `cargo run --release -p nebula-core --example bench`: portadas y lectura por formato.
+- `cargo run --release -p nebula-core --features pdf --example bench_library -- <pdfium.dll> <archivo.pdf>` mide la apertura de CBZ y EPUB, los filtros con 20 000 libros y la portada PDF. Sin argumentos omite la portada.
+- `node --test scripts/toc.test.mjs` comprueba la selección de la sección activa en índices con destinos repetidos o desordenados.
 - `cargo run --release -p nebula-core --features pdf --example bench_pdf -- <pdfium.dll> <archivo.pdf> [ancho] [páginas…]`: apertura, render, JPEG, vista previa y texto por página.
 - Tests de PDF con PDFium real: `set NEBULA_PDFIUM=src-tauri\resources\pdfium\pdfium.dll` (si no se define, se omiten).
 - `scripts/fetch-pdfium.ps1` descarga `pdfium.dll` (versión y SHA-256 fijados). **Hay que ejecutarlo antes de compilar.**
@@ -240,6 +242,19 @@ Objetivo: un índice navegable en los PDF y el número de página junto a cada s
 | v0.5.0 | **103–105 MB** con 31 elementos y portadas reales | **113–129 MB** (CBR sólido en doble página, webtoon de 40 páginas, CBR real de 83 páginas) | ~270–290 ms | 5,24 MiB |
 | v0.6.0 | **103–108 MB** con 34 elementos | **≈136 MB** máximo tras abrir un CBR en doble página y un EPUB en la misma sesión | ~80–290 ms | 5,28 MiB |
 | v1.0.0 | **106–107 MB** con 34 elementos; **112 MB** con 2034 elementos (antes de virtualizar: 209 MB) | 105–136 MB según formato | ~85–290 ms | 5,34 MiB (ejecutable 6,6 MB) |
+
+### Optimizaciones posteriores a v1.2.0 · 20/12/2026
+
+Prueba en release a 1200 × 800, con biblioteca aislada y documentos generados. RAM privada de la aplicación y sus seis procesos WebView2. Con un arranque independiente por caso, sin depurador, la biblioteca vacía ocupó 85,8 MiB. Medianas de 13 muestras por caso con tres títulos en la biblioteca, desde el segundo 2 hasta el 8.
+
+| Vista | RAM en reposo | Avances | Mediana | P95 |
+|---|---:|---:|---:|---:|
+| Inicio | 91,3 MiB | — | — | — |
+| PDF de texto, 750 páginas | 94,2 MiB | 45 | 12 ms | 12 ms |
+| CBZ, 90 imágenes de 1600 × 2400 | 93,0 MiB | 55 | 24 ms | 35 ms |
+| EPUB, 120 capítulos y notas | 162,1 MiB | 50 | 10 ms | 13 ms |
+
+En una sesión continua con diagnóstico de WebView2, se midió desde la orden de avance hasta el siguiente fotograma con el contenido listo, incluida la decodificación de la imagen nítida. El salto más lento entre los extremos del PDF tardó 59 ms. El máximo de RAM observado cada 0,5 s fue de 222,3 MiB en desplazamiento vertical del CBZ. Tras repetir aperturas y volver a Inicio quedaron 158,2 MiB a los 14 s. La prueba corta no permite descartar fugas a largo plazo.
 
 ## Registro de cambios del plan
 - Fase 1:

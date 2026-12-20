@@ -7,14 +7,13 @@
   import { library } from "#lib/stores/library.svelte.ts";
   import { nav } from "#lib/stores/nav.svelte.ts";
   import { toasts } from "#lib/stores/toasts.svelte.ts";
+  import { tocLookup, type TocPosition } from "#lib/toc.ts";
   import type { Book, Bookmark, EpubStyle, EpubTheme, SpineItem, TocEntry } from "#lib/types.ts";
   import BookmarksPanel from "./BookmarksPanel.svelte";
   import TocPanel, { type TocItem } from "./TocPanel.svelte";
 
   let { book }: { book: Book } = $props();
 
-  /** Posición de una entrada del índice: documento del spine y página dentro de él (desde 0). */
-  type TocPosition = { spine: number; page: number };
   /** Paginación completa del libro para el tamaño y estilo actuales. */
   type Pagination = { chapters: number[]; toc: (TocPosition | null)[] };
 
@@ -48,8 +47,8 @@
     sans: '"Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif',
   } as const;
 
-  let spine = $state<SpineItem[]>([]);
-  let toc = $state<TocEntry[]>([]);
+  let spine = $state.raw<SpineItem[]>([]);
+  let toc = $state.raw<TocEntry[]>([]);
   let chapter = $state(0);
   let page = $state(0);
   let pages = $state(1);
@@ -64,7 +63,7 @@
   let frameHeight = $state(0);
   /** Iframe oculto con el que se pagina el libro entero en segundo plano. */
   let measureFrame: HTMLIFrameElement | undefined = $state();
-  let pagination = $state<Pagination | null>(null);
+  let pagination = $state.raw<Pagination | null>(null);
   /** Capítulo al que corresponde `pages` (mientras carga otro, aún es el anterior). */
   let pagedChapter = $state(-1);
 
@@ -90,48 +89,37 @@
   /** Documento del spine al que apunta cada entrada del índice (−1 si a ninguno). */
   const tocSpine = $derived(toc.map((entry) => spineIndex.get(entry.href) ?? -1));
 
-  /**
-   * Páginas de cada documento. El capítulo visible usa su recuento en vivo,
-   * que también refleja imágenes cargadas después de medirlo.
-   */
-  const chapterPages = $derived(
-    pagination?.chapters.map((count, index) => (index === chapter && pagedChapter === chapter ? pages : count)) ??
-      null,
-  );
   /** Primera página (desde 0) de cada documento en el libro; el último valor es el total. */
   const offsets = $derived.by(() => {
-    if (!chapterPages) return null;
+    if (!pagination) return null;
     const result = [0];
-    for (const count of chapterPages) result.push(result[result.length - 1] + count);
+    for (const count of pagination.chapters) result.push(result[result.length - 1] + count);
     return result;
   });
-  const totalPages = $derived(offsets ? offsets[offsets.length - 1] : null);
+  // Solo las páginas posteriores al capítulo visible se desplazan si las
+  // imágenes tardías cambian su recuento respecto a la medición.
+  const pageDelta = $derived(pagination && pagedChapter === chapter ? pages - pagination.chapters[chapter] : 0);
+  const totalPages = $derived(offsets ? offsets[offsets.length - 1] + pageDelta : null);
   const globalPage = $derived(offsets && pagedChapter === chapter ? offsets[chapter] + page + 1 : null);
 
   /**
    * Entrada del índice de la posición actual: la última que empieza en esta
    * página o antes. Sin paginación completa, solo se compara el capítulo.
    */
-  const currentTocIndex = $derived.by(() => {
-    let found = -1;
-    toc.forEach((_, index) => {
-      const target = tocSpine[index];
-      if (target === -1 || target > chapter) return;
-      const at = pagination?.toc[index];
-      if (target === chapter && at && at.page > page) return;
-      found = index;
-    });
-    return found;
-  });
+  const findSection = $derived(
+    tocLookup(pagination?.toc ?? tocSpine.map((spine) => spine < 0 ? null : { spine, page: 0 })),
+  );
+  const currentTocIndex = $derived(findSection(chapter, page));
   const currentToc = $derived<TocEntry | null>(toc[currentTocIndex] ?? null);
 
   const tocItems = $derived<TocItem[]>(
     toc.map((entry, index) => {
       const at = pagination?.toc[index];
+      const shift = pageDelta && at && at.spine > chapter ? pageDelta : 0;
       return {
         title: entry.title,
         level: entry.level,
-        page: at && offsets ? offsets[at.spine] + at.page + 1 : null,
+        page: at && offsets ? offsets[at.spine] + at.page + 1 + shift : null,
         disabled: tocSpine[index] === -1,
       };
     }),
@@ -141,32 +129,34 @@
 
   $effect(() => {
     const id = book.id;
-    let cancelled = false;
+    const lifetime = new AbortController();
     // Sin seguimiento: `load` lee `loaded` y reabriría el libro al cambiar.
     untrack(() => void epubStyle.load());
     api
       .openBook(id)
       .then(async (opened) => {
-        if (cancelled) return;
+        if (lifetime.signal.aborted) return;
         if (opened.content.type !== "epub") throw new Error("El libro no es un EPUB.");
         void bookmarks.load();
         spine = opened.content.spine;
         toc = opened.content.toc;
         const locator = opened.progress?.locator;
         const start = locator?.type === "epub" ? locator : { spine: 0, position: 0 };
-        await frameReady();
-        if (cancelled) return;
+        await frameReady(() => frame, lifetime.signal);
+        if (lifetime.signal.aborted) return;
         const doc = frameDoc();
         if (doc) attachHandlers(doc);
         await loadChapter(Math.min(start.spine, spine.length - 1), { position: start.position });
-        ready = true;
+        if (!lifetime.signal.aborted) ready = true;
       })
       .catch((error) => {
+        if (lifetime.signal.aborted) return;
         toasts.show("error", `No se pudo abrir «${book.title}»`, errorMessage(error));
         nav.closeReader();
       });
     return () => {
-      cancelled = true;
+      lifetime.abort();
+      chapterRequest?.abort();
       void api.closeBook(id).catch(() => {});
     };
   });
@@ -200,19 +190,19 @@
   }
 
   /** Espera a que el iframe tenga su documento vacío (srcdoc) cargado. */
-  function frameReady(target: () => HTMLIFrameElement | undefined = () => frame): Promise<void> {
+  function frameReady(target: () => HTMLIFrameElement | undefined, signal: AbortSignal): Promise<void> {
     return new Promise((resolve) => {
       const check = () => {
         const doc = target()?.contentDocument;
-        if (doc && doc.readyState === "complete" && doc.body) resolve();
+        if (signal.aborted || (doc && doc.readyState === "complete" && doc.body)) resolve();
         else setTimeout(check, 16);
       };
       check();
     });
   }
 
-  async function fetchChapter(href: string): Promise<Document> {
-    const response = await fetch(epubUrl(book, href));
+  async function fetchChapter(href: string, signal: AbortSignal): Promise<Document> {
+    const response = await fetch(epubUrl(book, href), { signal });
     if (!response.ok) throw new Error(await response.text());
     const text = await response.text();
     const type = response.headers.get("content-type") ?? "";
@@ -229,12 +219,14 @@
   function sanitize(doc: Document) {
     doc.querySelectorAll(BLOCKED).forEach((element) => element.remove());
     for (const element of doc.querySelectorAll("*")) {
-      for (const attribute of [...element.attributes]) {
+      // La colección de atributos es viva: recorrerla al revés permite borrar sin copiarla.
+      for (let i = element.attributes.length - 1; i >= 0; i--) {
+        const attribute = element.attributes[i];
         const name = attribute.name.toLowerCase();
-        const value = attribute.value.trim().toLowerCase();
         if (name.startsWith("on")) element.removeAttribute(attribute.name);
-        else if ((name === "href" || name.endsWith(":href") || name === "src") && value.startsWith("javascript:"))
-          element.removeAttribute(attribute.name);
+        else if (name === "href" || name.endsWith(":href") || name === "src") {
+          if (attribute.value.trim().toLowerCase().startsWith("javascript:")) element.removeAttribute(attribute.name);
+        }
       }
     }
   }
@@ -249,8 +241,23 @@
     return head;
   }
 
+  /** Libera el temporizador al terminar o cancelar la espera de recursos. */
+  async function waitForResources(work: Promise<unknown>, ms: number, signal: AbortSignal) {
+    if (signal.aborted) return;
+    const stop = Promise.withResolvers<void>();
+    const timer = setTimeout(stop.resolve, ms);
+    const cancel = () => stop.resolve();
+    signal.addEventListener("abort", cancel, { once: true });
+    try {
+      await Promise.race([work, stop.promise]);
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", cancel);
+    }
+  }
+
   /** Espera a las hojas de estilo y fuentes, con un tope para no bloquear la lectura. */
-  async function settle(doc: Document) {
+  async function settle(doc: Document, signal: AbortSignal) {
     const sheets = [...doc.querySelectorAll<HTMLLinkElement>('link[rel~="stylesheet"]')].map(
       (link) =>
         link.sheet
@@ -260,14 +267,13 @@
               link.addEventListener("error", () => resolve(), { once: true });
             }),
     );
-    const timeout = new Promise<void>((resolve) => setTimeout(resolve, 1500));
-    await Promise.race([Promise.all(sheets), timeout]);
-    await Promise.race([doc.fonts.ready, timeout]);
+    await waitForResources(Promise.all(sheets).then(() => doc.fonts.ready), 1500, signal);
   }
 
   /** Sustituye el contenido de `doc` por un documento del libro, saneado y con el estilo del lector. */
-  async function renderChapter(doc: Document, item: SpineItem) {
-    const source = await fetchChapter(item.href);
+  async function renderChapter(doc: Document, item: SpineItem, signal: AbortSignal) {
+    const source = await fetchChapter(item.href, signal);
+    signal.throwIfAborted();
     sanitize(source);
     const head = ensureHead(source);
     const base = source.createElementNS(source.documentElement.namespaceURI, "base") as HTMLBaseElement;
@@ -280,6 +286,7 @@
     applyStyle(doc);
   }
 
+  let chapterRequest: AbortController | undefined;
   async function loadChapter(
     index: number,
     target: { position?: number; fragment?: string | null; last?: boolean } = {},
@@ -287,11 +294,16 @@
     const doc = frameDoc();
     const item = spine[index];
     if (!doc || !item) return;
+    chapterRequest?.abort();
+    chapterRequest = new AbortController();
+    const { signal } = chapterRequest;
     loading = true;
     try {
-      await renderChapter(doc, item);
+      await renderChapter(doc, item, signal);
+      if (signal.aborted) return;
       chapter = index;
-      await settle(doc);
+      await settle(doc, signal);
+      if (signal.aborted) return;
       paginate();
 
       if (target.last) page = pages - 1;
@@ -299,9 +311,9 @@
       else page = Math.min(pages - 1, Math.floor((target.position ?? 0) * pages + 1e-6));
       scrollToPage();
     } catch (error) {
-      toasts.show("error", "No se pudo mostrar el capítulo", errorMessage(error));
+      if (!signal.aborted) toasts.show("error", "No se pudo mostrar el capítulo", errorMessage(error));
     } finally {
-      loading = false;
+      if (!signal.aborted) loading = false;
     }
   }
 
@@ -400,11 +412,8 @@
 
   // ---------- Paginación del libro entero ----------
 
-  /** Generación de la medición en curso: al cambiar, la anterior se abandona. */
-  let measureGeneration = 0;
-
   /** Espera a las imágenes del documento (cambian su altura), con un tope. */
-  async function imagesSettled(doc: Document) {
+  async function imagesSettled(doc: Document, signal: AbortSignal) {
     const pending = [...doc.images]
       .filter((image) => !image.complete)
       .map(
@@ -415,19 +424,17 @@
           }),
       );
     if (pending.length === 0) return;
-    const timeout = new Promise<void>((resolve) => setTimeout(resolve, MEASURE_IMAGES_MS));
-    await Promise.race([Promise.all(pending), timeout]);
+    await waitForResources(Promise.all(pending), MEASURE_IMAGES_MS, signal);
   }
 
   /**
    * Pagina todos los documentos en el iframe oculto, que tiene el tamaño y el
    * estilo del visible, y calcula dónde empieza cada entrada del índice.
    */
-  async function measureBook(generation: number, key: string) {
-    const stale = () => generation !== measureGeneration;
-    await frameReady(() => measureFrame);
+  async function measureBook(signal: AbortSignal, key: string) {
+    await frameReady(() => measureFrame, signal);
     const doc = measureFrame?.contentDocument;
-    if (!doc || stale()) return;
+    if (!doc || signal.aborted) return;
     const chapters: number[] = [];
     const positions: (TocPosition | null)[] = toc.map(() => null);
     const entriesBySpine = new Map<number, number[]>();
@@ -440,12 +447,14 @@
     for (const [index, item] of spine.entries()) {
       let count = 1;
       try {
-        await renderChapter(doc, item);
-        await settle(doc);
-        await imagesSettled(doc);
-        if (stale()) return;
+        await renderChapter(doc, item, signal);
+        await settle(doc, signal);
+        if (signal.aborted) return;
+        await imagesSettled(doc, signal);
+        if (signal.aborted) return;
         count = countPages(doc);
       } catch {
+        if (signal.aborted) return;
         // Documento ilegible: el lector tampoco podrá mostrarlo; cuenta como una página.
       }
       chapters.push(count);
@@ -455,7 +464,7 @@
       }
       // Cede el hilo entre capítulos para no entorpecer la lectura.
       await new Promise((resolve) => setTimeout(resolve, 0));
-      if (stale()) return;
+      if (signal.aborted) return;
     }
     // Libera el último capítulo medido (sus imágenes decodificadas siguen en memoria si no).
     doc.body?.replaceChildren();
@@ -478,14 +487,16 @@
     void spine;
     void toc;
     const key = [frameWidth, frameHeight, style.font, style.fontSize, style.lineHeight, style.margin].join("|");
-    const generation = ++measureGeneration;
     const cached = measured.get(key);
     untrack(() => (pagination = cached ?? null));
     if (cached) return;
-    const timer = setTimeout(() => void measureBook(generation, key), MEASURE_DELAY_MS);
+    const controller = new AbortController();
+    const target = measureFrame;
+    const timer = setTimeout(() => void measureBook(controller.signal, key), MEASURE_DELAY_MS);
     return () => {
       clearTimeout(timer);
-      measureGeneration++;
+      controller.abort();
+      target.contentDocument?.body?.replaceChildren();
     };
   });
 
@@ -617,7 +628,7 @@
     const index = spineIndex.get(href) ?? -1;
     if (index === -1) return;
     panel = null;
-    if (index === chapter) {
+    if (index === chapter && !loading) {
       page = fragment ? pageOfFragment(fragment) : 0;
       scrollToPage();
     } else {
@@ -758,7 +769,7 @@
     if (bookmark.locator.type !== "epub") return;
     panel = null;
     const { spine: target, position } = bookmark.locator;
-    if (target === chapter) {
+    if (target === chapter && !loading) {
       page = Math.min(pages - 1, Math.floor(position * pages + 1e-6));
       scrollToPage();
     } else {
