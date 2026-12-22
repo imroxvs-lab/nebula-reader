@@ -169,7 +169,7 @@ pub async fn book_open(state: State<'_, AppState>, id: BookId) -> CommandResult<
                 ));
             }
             let (units, content, fresh_metadata) = if book.format == BookFormat::Pdf {
-                // Los PDF no se mantienen abiertos: cada página se renderiza aparte.
+                // Los PDF no pasan por la caché de documentos: los abre la cola de PDFium.
                 let summary = state.pdf()?.summary(&book.path)?;
                 let fresh = Some(summary.metadata)
                     .filter(|m| book.author.is_none() && !m.is_empty());
@@ -182,7 +182,7 @@ pub async fn book_open(state: State<'_, AppState>, id: BookId) -> CommandResult<
                     fresh,
                 )
             } else {
-                let (_, document) = state.document(id)?;
+                let document = state.document(id)?;
                 let document = document
                     .lock()
                     .map_err(|_| CommandError::internal("documento en estado inválido"))?;

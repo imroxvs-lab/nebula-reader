@@ -5,6 +5,7 @@
 
 mod rar;
 mod sevenz;
+mod solid;
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -140,11 +141,15 @@ enum ArchiveBackend {
     /// RAR se reabre en cada lectura (la biblioteca UnRAR es secuencial).
     Rar,
     SevenZ(Box<sevenz::SevenZ>),
+    /// RAR o 7z sólido: las páginas dependen de las anteriores.
+    Solid(solid::SolidReader),
 }
 
-/// Páginas leídas por adelantado en formatos secuenciales (RAR, 7z sólido).
-const READ_AHEAD: usize = 3;
-/// Páginas que se conservan en la caché de lectura anticipada.
+/// En archivos sólidos, páginas vecinas (antes y después de la pedida) que se
+/// conservan si hay que descomprimirlas de camino.
+const KEEP_BEHIND: usize = 1;
+const KEEP_AHEAD: usize = 3;
+/// Páginas descomprimidas que se conservan en archivos sólidos.
 const CACHE_PAGES: usize = 8;
 
 /// Cómic abierto, con su índice de páginas ordenado.
@@ -155,10 +160,11 @@ pub struct ComicArchive {
     backend: ArchiveBackend,
     pages: Vec<PageEntry>,
     limits: ArchiveLimits,
-    /// Páginas leídas por adelantado (índice de página, bytes), la más reciente al final.
+    /// Páginas ya descomprimidas de un archivo sólido (índice de página, bytes),
+    /// la más reciente al final. En los demás formatos queda vacía.
     cache: VecDeque<(usize, Vec<u8>)>,
-    /// Entrada `ComicInfo.xml` (ordinal y nombre), si existe.
-    comic_info: Option<(usize, String)>,
+    /// Ordinal de la entrada `ComicInfo.xml`, si existe.
+    comic_info: Option<usize>,
 }
 
 /// Tamaño máximo aceptado para `ComicInfo.xml`.
@@ -207,10 +213,23 @@ impl ComicArchive {
                 let entries = list_zip(&zip, &path, limits)?;
                 (ArchiveBackend::Zip(zip), entries)
             }
-            ContainerKind::Rar => (ArchiveBackend::Rar, rar::list(&path)?),
+            ContainerKind::Rar => {
+                let listing = rar::list(&path)?;
+                let backend = if listing.solid {
+                    ArchiveBackend::Solid(solid::SolidReader::rar(&path))
+                } else {
+                    ArchiveBackend::Rar
+                };
+                (backend, listing.entries)
+            }
             ContainerKind::SevenZ => {
-                let (archive, entries) = sevenz::SevenZ::open(&path)?;
-                (ArchiveBackend::SevenZ(Box::new(archive)), entries)
+                let (archive, entries) = sevenz::list(&path)?;
+                let backend = if archive.is_solid {
+                    ArchiveBackend::Solid(solid::SolidReader::seven_z(&path, archive))
+                } else {
+                    ArchiveBackend::SevenZ(Box::new(sevenz::SevenZ::new(&path, archive)?))
+                };
+                (backend, entries)
             }
         };
         if entries.len() > limits.max_entries {
@@ -228,7 +247,7 @@ impl ComicArchive {
         let comic_info = entries
             .iter()
             .find(|e| e.is_file && !e.encrypted && e.name.eq_ignore_ascii_case("ComicInfo.xml"))
-            .map(|e| (e.ordinal, e.name.clone()));
+            .map(|e| e.ordinal);
         let mut pages: Vec<PageEntry> = entries
             .into_iter()
             .filter(|e| e.is_file && !e.encrypted && is_safe_name(&e.name) && !is_ignored(&e.name))
@@ -256,7 +275,7 @@ impl ComicArchive {
             backend,
             pages,
             limits,
-            cache: VecDeque::with_capacity(CACHE_PAGES),
+            cache: VecDeque::new(),
             comic_info,
         })
     }
@@ -266,21 +285,12 @@ impl ComicArchive {
     /// # Errors
     /// Errores de lectura del archivo.
     pub fn read_comic_info(&mut self) -> CoreResult<Option<Vec<u8>>> {
-        let Some((ordinal, name)) = self.comic_info.clone() else {
+        let Some(ordinal) = self.comic_info else {
             return Ok(None);
         };
-        let limit = MAX_COMIC_INFO_BYTES;
-        let bytes = match &mut self.backend {
-            ArchiveBackend::Zip(zip) => read_zip_entry(zip, &self.path, ordinal, 0, limit)?,
-            ArchiveBackend::Rar => rar::read(&self.path, &[ordinal], limit)?
-                .remove(&ordinal)
-                .unwrap_or_default(),
-            ArchiveBackend::SevenZ(archive) => archive
-                .read(&self.path, &[name.as_str()], limit)?
-                .remove(&name)
-                .unwrap_or_default(),
-        };
-        Ok(Some(bytes))
+        let bytes = self.read_entry(ordinal, &[], 0, MAX_COMIC_INFO_BYTES)?;
+        let bytes = bytes.into_iter().next_back().map(|(_, bytes)| bytes);
+        Ok(bytes)
     }
 
     /// Ruta del archivo.
@@ -305,10 +315,10 @@ impl ComicArchive {
 
     /// Lee los bytes de una página.
     ///
-    /// En ZIP la lectura es directa. En RAR y 7z sólido se leen además las
-    /// [`READ_AHEAD`] páginas siguientes en la misma pasada y se guardan en una
-    /// caché pequeña, porque leer cada página por separado obligaría a recorrer
-    /// el archivo desde el principio cada vez.
+    /// En ZIP y en RAR y 7z normales se lee solo esa página. En los sólidos hay
+    /// que descomprimir las anteriores: se continúa desde la última lectura si
+    /// la página está más adelante, y las últimas páginas leídas se guardan en
+    /// una caché pequeña, porque volver atrás obliga a empezar desde el principio.
     ///
     /// # Errors
     /// - [`CoreError::PageOutOfRange`] si el índice no existe.
@@ -316,72 +326,72 @@ impl ComicArchive {
     /// - [`CoreError::Archive`] si la entrada está dañada.
     pub fn read_page(&mut self, index: usize) -> CoreResult<PageData> {
         let count = self.pages.len();
-        let image_type = self
+        let page = self
             .pages
             .get(index)
-            .ok_or(CoreError::PageOutOfRange { index, count })?
-            .image_type;
+            .ok_or(CoreError::PageOutOfRange { index, count })?;
+        let (entry, image_type) = (page.entry, page.image_type);
         if let Some(position) = self.cache.iter().position(|(cached, _)| *cached == index)
-            && let Some((_, bytes)) = self.cache.remove(position)
+            && let Some(page) = self.cache.remove(position)
         {
-            self.cache.push_back((index, bytes.clone()));
+            let bytes = page.1.clone();
+            self.cache.push_back(page);
             return Ok(PageData { bytes, image_type });
         }
 
         let limit = self.limits.max_page_bytes;
-        let bytes = match &mut self.backend {
-            ArchiveBackend::Zip(zip) => {
-                read_zip_entry(zip, &self.path, self.pages[index].entry, index, limit)?
+        if !matches!(self.backend, ArchiveBackend::Solid(_)) {
+            let mut read = self.read_entry(entry, &[], index, limit)?;
+            let (_, bytes) = read.pop().ok_or_else(|| missing(&self.path, index))?;
+            if bytes.len() as u64 > limit {
+                return Err(CoreError::PageTooLarge { index, limit });
             }
-            ArchiveBackend::Rar => {
-                let window = window(index, count);
-                let ordinals: Vec<usize> = window.iter().map(|&i| self.pages[i].entry).collect();
-                let mut found =
-                    rar::read(&self.path, &ordinals, limit).map_err(|e| page_index_in(e, index))?;
-                let mut target = None;
-                for page in window {
-                    if let Some(bytes) = found.remove(&self.pages[page].entry) {
-                        if page == index {
-                            target = Some(bytes);
-                        } else {
-                            remember(&mut self.cache, page, bytes);
-                        }
-                    }
-                }
-                target.ok_or_else(|| missing(&self.path, index))?
-            }
-            ArchiveBackend::SevenZ(archive) => {
-                let window = window(index, count);
-                let names: Vec<&str> = window
-                    .iter()
-                    .map(|&i| self.pages[i].name.as_str())
-                    .collect();
-                let mut found = archive
-                    .read(&self.path, &names, limit)
-                    .map_err(|e| page_index_in(e, index))?;
-                let mut target = None;
-                for page in window {
-                    if let Some(bytes) = found.remove(&self.pages[page].name) {
-                        if page == index {
-                            target = Some(bytes);
-                        } else {
-                            remember(&mut self.cache, page, bytes);
-                        }
-                    }
-                }
-                target.ok_or_else(|| missing(&self.path, index))?
-            }
-        };
-        if bytes.len() as u64 > limit {
-            return Err(CoreError::PageTooLarge { index, limit });
+            return Ok(PageData { bytes, image_type });
         }
-        Ok(PageData { bytes, image_type })
-    }
-}
 
-/// Página pedida y las siguientes que se leen en la misma pasada.
-fn window(index: usize, count: usize) -> Vec<usize> {
-    (index..count.min(index + 1 + READ_AHEAD)).collect()
+        let window = index.saturating_sub(KEEP_BEHIND)..count.min(index + 1 + KEEP_AHEAD);
+        let keep: Vec<_> = window
+            .clone()
+            .filter(|page| *page != index && !self.cache.iter().any(|(cached, _)| cached == page))
+            .map(|page| self.pages[page].entry)
+            .collect();
+        let read = self.read_entry(entry, &keep, index, limit)?;
+        // La página pedida llega la última: queda como la más reciente.
+        for (ordinal, bytes) in read {
+            if let Some(page) = window.clone().find(|&p| self.pages[p].entry == ordinal) {
+                remember(&mut self.cache, page, bytes);
+            }
+        }
+        match self.cache.back() {
+            Some((cached, bytes)) if *cached == index => Ok(PageData {
+                bytes: bytes.clone(),
+                image_type,
+            }),
+            _ => Err(missing(&self.path, index)),
+        }
+    }
+
+    /// Lee la entrada `ordinal`; `index` es la página que se indica en los
+    /// errores. En archivos sólidos puede devolver también entradas de `keep`,
+    /// siempre antes que la pedida.
+    fn read_entry(
+        &mut self,
+        ordinal: usize,
+        keep: &[usize],
+        index: usize,
+        limit: u64,
+    ) -> CoreResult<solid::Entries> {
+        let single = |bytes| vec![(ordinal, bytes)];
+        match &mut self.backend {
+            ArchiveBackend::Zip(zip) => {
+                read_zip_entry(zip, &self.path, ordinal, index, limit).map(single)
+            }
+            ArchiveBackend::Rar => rar::read(&self.path, ordinal, limit).map(single),
+            ArchiveBackend::SevenZ(archive) => archive.read(&self.path, ordinal, limit).map(single),
+            ArchiveBackend::Solid(reader) => reader.read(ordinal, keep, limit),
+        }
+        .map_err(|e| page_index_in(e, index))
+    }
 }
 
 fn remember(cache: &mut VecDeque<(usize, Vec<u8>)>, page: usize, bytes: Vec<u8>) {

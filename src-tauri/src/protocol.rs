@@ -128,7 +128,7 @@ fn parse_route(path: &str, query: Option<&str>) -> Option<Route> {
 }
 
 fn serve_page(state: &AppState, id: BookId, index: usize) -> CommandResult<HttpResponse> {
-    let (_, document) = state.document(id)?;
+    let document = state.document(id)?;
     let mut document = document
         .lock()
         .map_err(|_| CommandError::internal("documento en estado inválido"))?;
@@ -175,7 +175,7 @@ async fn serve_pdf(
 }
 
 fn serve_epub(state: &AppState, id: BookId, href: &str) -> CommandResult<HttpResponse> {
-    let (_, document) = state.document(id)?;
+    let document = state.document(id)?;
     let mut document = document
         .lock()
         .map_err(|_| CommandError::internal("documento en estado inválido"))?;

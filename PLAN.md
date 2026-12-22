@@ -42,6 +42,8 @@ Flujo de trabajo **por fases**:
 - `cargo run -p nebula-core --example import -- <db> <rutas>`: importación sin interfaz.
 - `cargo run --release -p nebula-core --example bench`: portadas y lectura por formato.
 - `cargo run --release -p nebula-core --features pdf --example bench_library -- <pdfium.dll> <archivo.pdf>` mide la apertura de CBZ y EPUB, los filtros con 20 000 libros y la portada PDF. Sin argumentos omite la portada.
+- `cargo run --release -p nebula-core --example bench_pages -- <cómic> [páginas]`: lectura seguida de un cómic y salto a la mitad (CBZ, CBR y CB7, sólidos o no).
+- `node --test scripts/pagination.test.mjs` comprueba la paginación de los EPUB guardada entre sesiones.
 - `node --test scripts/toc.test.mjs` comprueba la selección de la sección activa en índices con destinos repetidos o desordenados.
 - `cargo run --release -p nebula-core --features pdf --example bench_pdf -- <pdfium.dll> <archivo.pdf> [ancho] [páginas…]`: apertura, render, JPEG, vista previa y texto por página.
 - Tests de PDF con PDFium real: `set NEBULA_PDFIUM=src-tauri\resources\pdfium\pdfium.dll` (si no se define, se omiten).
@@ -274,6 +276,27 @@ Prueba en release a 1200 × 800, con biblioteca aislada y documentos generados. 
 
 En una sesión continua con diagnóstico de WebView2, se midió desde la orden de avance hasta el siguiente fotograma con el contenido listo, incluida la decodificación de la imagen nítida. El salto más lento entre los extremos del PDF tardó 59 ms. El máximo de RAM observado cada 0,5 s fue de 222,3 MiB en desplazamiento vertical del CBZ. Tras repetir aperturas y volver a Inicio quedaron 158,2 MiB a los 14 s. La prueba corta no permite descartar fugas a largo plazo.
 
+### Optimizaciones de v1.3.1 · 22/12/2026
+
+Release a 1200 × 800, con bibliotecas aisladas y documentos generados. «App» es el proceso principal y «total», la app con sus procesos WebView2 (con la depuración remota activa, igual en las dos versiones). Una o dos ejecuciones por caso.
+
+| Caso | v1.3.0 | v1.3.1 |
+|---|---:|---:|
+| CB7 sólido (120 páginas, 158 MB): primera página | 6,3 s | 0,5 s |
+| CB7 sólido: CPU de la app al leer 10 páginas | 19,2 s | 1,7 s |
+| CB7 sólido: RAM total | 394 MB | 119 MB |
+| CBR sólido: CPU de la app al pasar 25 páginas seguidas | 6,2 s | 3,5 s |
+| CBR sólido: espera máxima al pasar página | 329 ms | 63 ms |
+| CBR sólido: RAM total | 111 MB | 148 MB (ver el registro) |
+| EPUB de 1291 páginas ya abierto antes: total de páginas en el pie | 1254 ms | 8 ms |
+| EPUB de 1291 páginas ya abierto antes: RAM total | 187 MB | 93 MB |
+| Importar 800 archivos recién copiados (EPUB y CBZ) | 7,1 s | 1,8 s |
+| JPEG de una página de PDF a 1536 px | ≈40 ms | ≈24 ms |
+| Portada de una página de 1600 × 2400 | ≈45 ms | ≈34 ms |
+| Ejecutable | 6,85 MB | 6,96 MB |
+
+El arranque (≈430 ms hasta la interfaz), la RAM en reposo (≈90 MB) y el paso de páginas en CBZ y PDF no cambian de forma apreciable.
+
 ## Registro de cambios del plan
 - Fase 1:
   - **SvelteKit 3.4** en vez de 2.x por decisión del usuario: 2.x tenía vulnerabilidades (`@sveltejs/kit`, `cookie`) según `npm audit`; ahora da 0.
@@ -388,3 +411,12 @@ En una sesión continua con diagnóstico de WebView2, se midió desde la orden d
   - **Medido en la app** (compilación de desarrollo con depuración, así que los totales son mayores que en release): el renderizador ocupa lo mismo en continuo que en una página (134 frente a 133 MiB) y la ventana de capítulos se queda en 1–6 documentos.
   - **Barra de páginas** (10.5): un `input range` como el del PDF. Con la paginación calculada va por páginas del libro; mientras se calcula, por fracción del libro según el tamaño de los documentos. Al arrastrar solo cambia la vista previa; se navega al soltar (o con cada pulsación de teclado), para no cargar los capítulos intermedios. La vista previa es la página real en miniatura: un iframe con el tamaño y estilo del lector, escalado a 240 px de ancho, que solo carga un documento al cambiar de capítulo (dentro del mismo, desplaza la página) y como mucho cada 80 ms; libera el capítulo 3 s después de ocultarse. Debajo, la página y la sección. **Fallo encontrado en la prueba**: en modo continuo, saltar al inicio de una página mostraba la anterior, porque el desplazamiento es un número entero de píxeles y la fracción quedaba un pelo por debajo; se calcula con una tolerancia del 1 % de página.
   - **Pendiente o limitado**: las hojas de estilo de los capítulos se acumulan en el documento continuo mientras se lee (no se quitan al descargar el capítulo); RAM no medida en release.
+- Optimizaciones de v1.3.1:
+  - **Archivos sólidos** (`archive/solid.rs`): cada lectura de un RAR o 7z sólido volvía a descomprimir desde el principio, así que cada página costaba más que la anterior. Ahora un hilo conserva el descompresor donde se quedó y solo volver atrás o cambiar de bloque obliga a empezar. Hace falta un hilo porque el descompresor RAR no se puede mover entre hilos y el de 7z solo se recorre desde dentro de una función. **Coste**: el descompresor ocupa memoria mientras el cómic está abierto (≈40 MB más en el CBR de prueba). Se libera al cerrar el cómic o tras 2 minutos sin pedir páginas.
+  - **7z con un solo hilo**: con varios, el descompresor guardaba en memoria trozos enteros ya descomprimidos.
+  - **RAR y 7z no sólidos**: se lee solo la página pedida, sin adelantar las siguientes. La primera página y las portadas llegan antes (191 → 47 ms en el CB7 de prueba); cada página siguiente cuesta algo más, pero la precarga de la interfaz lo oculta.
+  - **PDF**: los trabajos seguidos de un mismo libro comparten el archivo abierto (texto de la última página de un PDF de 750: de 11,0 a 1,6 ms). PDFium retiene los datos de cada página leída (≈1,3 MB por página en un PDF escaneado, 156 MB tras 120), por eso se reabre cada 16 trabajos y se cierra tras 2 s sin trabajo. PDFium se carga al usar el primer PDF, no al arrancar.
+  - **`opt-level = 3` solo en los crates de imagen** (`image`, `jpeg-encoder`, `zune-core`, `zune-jpeg`): un 40 % menos de tiempo en el JPEG de una página de PDF y un 25 % menos en las portadas. La opción global, descartada en su día, hacía crecer el ejecutable un 39 %; con todos estos cambios crece un 1,6 %. En `lzma-rust2`, `sevenz-rust2` y `unrar_sys` no se notó.
+  - **Importación y reescaneo**: los metadatos se leen con 4 hilos y se conserva el orden. En archivos nuevos la mayor parte del tiempo es el análisis del antivirus al abrirlos.
+  - **Paginación del EPUB entre sesiones** (`pagination.ts`): se guardan en `localStorage` las 20 últimas. La clave incluye el libro, su tamaño, el tamaño y estilo del lector, la escala de pantalla y la versión del navegador. No se guarda si algún recurso no llegó a tiempo. Si cambia algo que mueva el texto en modo paginado hay que subir `PAGINATION_VERSION`.
+  - **Servir páginas** ya no consulta SQLite si el documento está abierto, así que no espera a que termine una importación.

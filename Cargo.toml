@@ -37,3 +37,14 @@ lto = true
 opt-level = "s"
 panic = "abort"
 strip = true
+
+# Lo que más CPU gasta (decodificar y codificar imágenes) se optimiza para
+# velocidad; el resto, para tamaño. Medido: página de PDF -40 %, portada -25 %.
+[profile.release.package.image]
+opt-level = 3
+[profile.release.package.jpeg-encoder]
+opt-level = 3
+[profile.release.package.zune-core]
+opt-level = 3
+[profile.release.package.zune-jpeg]
+opt-level = 3

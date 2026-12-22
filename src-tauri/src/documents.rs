@@ -7,7 +7,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use nebula_core::{BookId, CoreResult, OpenDocument};
+use nebula_core::{BookId, OpenDocument};
 
 use crate::error::{CommandError, CommandResult};
 
@@ -38,7 +38,7 @@ impl DocumentCache {
     /// las peticiones de otros documentos mientras se indexa un archivo.
     pub fn get_or_open<F>(&self, id: BookId, open: F) -> CommandResult<SharedDocument>
     where
-        F: FnOnce() -> CoreResult<OpenDocument>,
+        F: FnOnce() -> CommandResult<OpenDocument>,
     {
         if let Some(found) = self.touch(id)? {
             return Ok(found);
@@ -123,7 +123,7 @@ mod tests {
     fn open_into(cache: &DocumentCache, id: i64, path: &std::path::Path) {
         cache
             .get_or_open(BookId::new(id), || {
-                nebula_core::ComicArchive::open(path).map(OpenDocument::Comic)
+                Ok(OpenDocument::Comic(nebula_core::ComicArchive::open(path)?))
             })
             .expect("abrir");
     }
@@ -147,9 +147,7 @@ mod tests {
         let cache = DocumentCache::new(2);
         open_into(&cache, 1, &path);
         let result = cache.get_or_open(BookId::new(1), || {
-            Err(nebula_core::CoreError::NoPages(PathBuf::from(
-                "no se debe llamar",
-            )))
+            Err(CommandError::internal("no se debe llamar"))
         });
         assert!(result.is_ok());
     }

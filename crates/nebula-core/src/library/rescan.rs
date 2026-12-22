@@ -13,7 +13,7 @@ use rusqlite::params;
 use super::Library;
 use crate::domain::{BookFormat, BookId, NewBook, RescanReport, Timestamp};
 use crate::error::{CoreError, CoreResult};
-use crate::import::{collect_paths, enrich};
+use crate::import::{collect_paths, enrich_all};
 
 /// Libro conocido por la biblioteca, para comprobar su archivo.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,11 +85,12 @@ pub fn plan_rescan<P: AsRef<Path>>(known: Vec<KnownFile>, folders: &[P]) -> Resc
             relocated.insert(id);
             plan.moved.push((id, candidate.path, candidate.file_size));
         } else {
-            // Leer los archivos comprimidos antes de adquirir el bloqueo de SQLite.
-            plan.added.push(enrich(candidate));
+            plan.added.push(candidate);
         }
     }
     plan.missing.retain(|id| !relocated.contains(id));
+    // Leer los archivos comprimidos antes de adquirir el bloqueo de SQLite.
+    plan.added = enrich_all(plan.added);
     plan
 }
 

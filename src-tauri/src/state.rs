@@ -1,10 +1,10 @@
 //! Estado compartido de la aplicación.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use nebula_core::pdf::PdfEngine;
-use nebula_core::{Book, BookId, CoreResult, Library, OpenDocument};
+use nebula_core::{BookId, CoreResult, Library, OpenDocument};
 use tokio::sync::Semaphore;
 
 use crate::documents::{DocumentCache, SharedDocument};
@@ -28,42 +28,81 @@ pub struct AppState {
     documents: Arc<DocumentCache>,
     thumbs_dir: Arc<PathBuf>,
     cover_permits: Arc<Semaphore>,
-    /// Motor PDF; `None` si `pdfium.dll` no está disponible.
-    pdf: Option<Arc<PdfEngine>>,
-    /// Cola de PDFium para la lectura (páginas y texto); `None` sin motor PDF.
-    pdf_queue: Option<Arc<PdfQueue>>,
+    pdf: Arc<LazyPdf>,
+}
+
+/// PDFium se carga la primera vez que hace falta: quien no abre PDF no paga su
+/// memoria ni su tiempo de arranque.
+#[derive(Debug)]
+struct LazyPdf {
+    /// Ruta de `pdfium.dll`; `None` si no se conoce la carpeta de recursos.
+    library: Option<PathBuf>,
+    /// `None` si el motor no está disponible.
+    loaded: OnceLock<Option<Pdf>>,
+}
+
+/// Motor PDF y su cola para la lectura (páginas y texto).
+#[derive(Debug)]
+struct Pdf {
+    engine: Arc<PdfEngine>,
+    queue: PdfQueue,
+}
+
+impl LazyPdf {
+    fn get(&self) -> CommandResult<&Pdf> {
+        self.loaded
+            .get_or_init(|| self.library.as_deref().and_then(load_pdf))
+            .as_ref()
+            .ok_or_else(|| {
+                CommandError::unsupported(
+                    "No se encontró el motor de PDF (pdfium.dll). Reinstala Nebula Reader para leer PDF.",
+                )
+            })
+    }
+}
+
+/// Carga PDFium. Si falta, los PDF quedan deshabilitados pero la app funciona
+/// con normalidad.
+fn load_pdf(library: &Path) -> Option<Pdf> {
+    let engine = PdfEngine::load(library)
+        .inspect_err(|error| {
+            tracing::warn!(path = %library.display(), %error, "motor PDF no disponible");
+        })
+        .ok()?;
+    let engine = Arc::new(engine);
+    let queue = PdfQueue::start(Arc::clone(&engine))
+        .inspect_err(|error| {
+            tracing::warn!(%error, "no se pudo crear el hilo de PDF; PDF deshabilitado");
+        })
+        .ok()?;
+    tracing::info!(path = %library.display(), "motor PDF cargado");
+    Some(Pdf { engine, queue })
 }
 
 impl AppState {
-    /// Crea el estado con una biblioteca abierta y la carpeta de miniaturas.
-    pub fn new(library: Library, thumbs_dir: PathBuf, pdf: Option<PdfEngine>) -> Self {
-        let pdf = pdf.map(Arc::new);
-        let pdf_queue = pdf.as_ref().and_then(|engine| {
-            PdfQueue::start(Arc::clone(engine))
-                .inspect_err(|error| {
-                    tracing::warn!(%error, "no se pudo crear el hilo de PDF; PDF deshabilitado");
-                })
-                .ok()
-                .map(Arc::new)
-        });
+    /// Crea el estado con una biblioteca abierta, la carpeta de miniaturas y la
+    /// ruta de `pdfium.dll`, que se cargará al usar el primer PDF.
+    pub fn new(library: Library, thumbs_dir: PathBuf, pdfium: Option<PathBuf>) -> Self {
         Self {
             library: Arc::new(Mutex::new(library)),
             documents: Arc::new(DocumentCache::new(OPEN_DOCUMENTS)),
             thumbs_dir: Arc::new(thumbs_dir),
             cover_permits: Arc::new(Semaphore::new(PARALLEL_COVERS)),
-            pdf,
-            pdf_queue,
+            pdf: Arc::new(LazyPdf {
+                library: pdfium,
+                loaded: OnceLock::new(),
+            }),
         }
     }
 
     /// Motor PDF, o un error comprensible si no está disponible.
     pub fn pdf(&self) -> CommandResult<&PdfEngine> {
-        self.pdf.as_deref().ok_or_else(no_pdf_engine)
+        Ok(&self.pdf.get()?.engine)
     }
 
     /// Cola de PDFium para la lectura, o un error comprensible si no hay motor.
     pub fn pdf_queue(&self) -> CommandResult<&PdfQueue> {
-        self.pdf_queue.as_deref().ok_or_else(no_pdf_engine)
+        Ok(&self.pdf.get()?.queue)
     }
 
     /// Carpeta de la caché de miniaturas.
@@ -116,17 +155,12 @@ impl AppState {
 
     /// Devuelve el documento abierto de un libro, abriéndolo si hace falta.
     /// Solo desde hilos bloqueantes.
-    pub fn document(&self, id: BookId) -> CommandResult<(Book, SharedDocument)> {
-        let book = self.library_blocking(|lib| lib.get(id))?;
-        let document = self
-            .documents
-            .get_or_open(id, || OpenDocument::open(&book.path, book.format))?;
-        Ok((book, document))
+    pub fn document(&self, id: BookId) -> CommandResult<SharedDocument> {
+        // La biblioteca solo se consulta al abrir: así servir páginas no espera
+        // si está ocupada (p. ej. con una importación).
+        self.documents.get_or_open(id, || {
+            let book = self.library_blocking(|lib| lib.get(id))?;
+            Ok(OpenDocument::open(&book.path, book.format)?)
+        })
     }
-}
-
-fn no_pdf_engine() -> CommandError {
-    CommandError::unsupported(
-        "No se encontró el motor de PDF (pdfium.dll). Reinstala Nebula Reader para leer PDF.",
-    )
 }

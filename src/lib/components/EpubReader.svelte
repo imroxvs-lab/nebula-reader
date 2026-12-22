@@ -7,15 +7,13 @@
   import { library } from "#lib/stores/library.svelte.ts";
   import { nav } from "#lib/stores/nav.svelte.ts";
   import { toasts } from "#lib/stores/toasts.svelte.ts";
+  import { loadPagination, savePagination, type Pagination } from "#lib/pagination.ts";
   import { tocLookup, type TocPosition } from "#lib/toc.ts";
   import type { Book, Bookmark, EpubStyle, EpubTheme, SpineItem, TocEntry } from "#lib/types.ts";
   import BookmarksPanel from "./BookmarksPanel.svelte";
   import TocPanel, { type TocItem } from "./TocPanel.svelte";
 
   let { book }: { book: Book } = $props();
-
-  /** Paginación completa del libro para el tamaño y estilo actuales. */
-  type Pagination = { chapters: number[]; toc: (TocPosition | null)[] };
 
   const SAVE_DEBOUNCE_MS = 600;
   /** Espera tras un cambio de tamaño o estilo antes de repaginar el libro entero. */
@@ -24,6 +22,11 @@
   const MEASURE_IMAGES_MS = 1500;
   /** Paginaciones completas que se recuerdan (distintos tamaños o estilos). */
   const MEASURE_CACHE_SIZE = 4;
+  /**
+   * Versión de las paginaciones guardadas en disco. Hay que subirla si cambia
+   * algo que mueva el texto en modo paginado (`styleSheet`, `sanitize`…).
+   */
+  const PAGINATION_VERSION = 1;
   const CHROME_HIDE_MS = 3000;
   const WHEEL_LOCK_MS = 250;
   const STYLE_ID = "nebula-reader-style";
@@ -76,6 +79,7 @@
   let frameHeight = $state(0);
   /** Iframe oculto con el que se pagina el libro entero en segundo plano. */
   let measureFrame: HTMLIFrameElement | undefined = $state();
+  /** Paginación completa del libro para el tamaño y estilo actuales. */
   let pagination = $state.raw<Pagination | null>(null);
   /** Capítulo al que corresponde `pages` (mientras carga otro, aún es el anterior). */
   let pagedChapter = $state(-1);
@@ -292,23 +296,29 @@
     return head;
   }
 
-  /** Libera el temporizador al terminar o cancelar la espera de recursos. */
-  async function waitForResources(work: Promise<unknown>, ms: number, signal: AbortSignal) {
-    if (signal.aborted) return;
-    const stop = Promise.withResolvers<void>();
-    const timer = setTimeout(stop.resolve, ms);
-    const cancel = () => stop.resolve();
+  /**
+   * Espera a `work` como mucho `ms`. Devuelve si terminó a tiempo. Libera el
+   * temporizador al terminar o cancelar la espera.
+   */
+  async function waitForResources(work: Promise<unknown>, ms: number, signal: AbortSignal): Promise<boolean> {
+    if (signal.aborted) return false;
+    const stop = Promise.withResolvers<boolean>();
+    const cancel = () => stop.resolve(false);
+    const timer = setTimeout(cancel, ms);
     signal.addEventListener("abort", cancel, { once: true });
     try {
-      await Promise.race([work, stop.promise]);
+      return await Promise.race([work.then(() => true), stop.promise]);
     } finally {
       clearTimeout(timer);
       signal.removeEventListener("abort", cancel);
     }
   }
 
-  /** Espera a las hojas de estilo y fuentes, con un tope para no bloquear la lectura. */
-  async function settle(doc: Document, signal: AbortSignal) {
+  /**
+   * Espera a las hojas de estilo y fuentes, con un tope para no bloquear la
+   * lectura. Devuelve si llegaron a tiempo.
+   */
+  async function settle(doc: Document, signal: AbortSignal): Promise<boolean> {
     const sheets = [...doc.querySelectorAll<HTMLLinkElement>('link[rel~="stylesheet"]')].map(
       (link) =>
         link.sheet
@@ -318,7 +328,7 @@
               link.addEventListener("error", () => resolve(), { once: true });
             }),
     );
-    await waitForResources(Promise.all(sheets).then(() => doc.fonts.ready), 1500, signal);
+    return waitForResources(Promise.all(sheets).then(() => doc.fonts.ready), 1500, signal);
   }
 
   /**
@@ -487,8 +497,11 @@
 
   // ---------- Paginación del libro entero ----------
 
-  /** Espera a las imágenes del documento (cambian su altura), con un tope. */
-  async function imagesSettled(doc: Document, signal: AbortSignal) {
+  /**
+   * Espera a las imágenes del documento (cambian su altura), con un tope.
+   * Devuelve si llegaron a tiempo.
+   */
+  async function imagesSettled(doc: Document, signal: AbortSignal): Promise<boolean> {
     const pending = [...doc.images]
       .filter((image) => !image.complete)
       .map(
@@ -498,8 +511,8 @@
             image.addEventListener("error", () => resolve(), { once: true });
           }),
       );
-    if (pending.length === 0) return;
-    await waitForResources(Promise.all(pending), MEASURE_IMAGES_MS, signal);
+    if (pending.length === 0) return true;
+    return waitForResources(Promise.all(pending), MEASURE_IMAGES_MS, signal);
   }
 
   /**
@@ -512,6 +525,9 @@
     if (!doc || signal.aborted) return;
     const chapters: number[] = [];
     const positions: (TocPosition | null)[] = toc.map(() => null);
+    // Con recursos que no llegaron a tiempo el recuento puede ser corto: sirve
+    // para esta sesión, pero no se guarda.
+    let reliable = true;
     const entriesBySpine = new Map<number, number[]>();
     tocSpine.forEach((target, entry) => {
       if (target === -1) return;
@@ -523,13 +539,15 @@
       let count = 1;
       try {
         await renderChapter(doc, item, signal);
-        await settle(doc, signal);
+        const styled = await settle(doc, signal);
         if (signal.aborted) return;
-        await imagesSettled(doc, signal);
+        const illustrated = await imagesSettled(doc, signal);
         if (signal.aborted) return;
+        reliable &&= styled && illustrated;
         count = countPages(doc);
       } catch {
         if (signal.aborted) return;
+        reliable = false;
         // Documento ilegible: el lector tampoco podrá mostrarlo; cuenta como una página.
       }
       chapters.push(count);
@@ -544,9 +562,24 @@
     // Libera el último capítulo medido (sus imágenes decodificadas siguen en memoria si no).
     doc.body?.replaceChildren();
     pagination = { chapters, toc: positions };
+    if (reliable) savePagination(localStorage, storedKey(key), pagination);
+    remember(key, pagination);
+  }
+
+  function remember(key: string, value: Pagination) {
     measured.delete(key);
-    measured.set(key, pagination);
+    measured.set(key, value);
     if (measured.size > MEASURE_CACHE_SIZE) measured.delete(measured.keys().next().value ?? "");
+  }
+
+  /**
+   * Clave de una paginación en disco. Además del tamaño y el estilo (`key`),
+   * identifica el contenido del libro, la escala de la pantalla y la versión del
+   * navegador, que también pueden mover el texto.
+   */
+  function storedKey(key: string): string {
+    const content = [book.id, book.addedAt, sizeOffsets[sizeOffsets.length - 1]];
+    return [PAGINATION_VERSION, ...content, devicePixelRatio, navigator.userAgent, key].join("|");
   }
 
   /**
@@ -555,17 +588,20 @@
    */
   const measured = new Map<string, Pagination>();
 
-  // Se repagina el libro al abrirlo y cuando cambia algo que mueve el texto
-  // (tamaño del lector, fuente, tamaño, interlineado o márgenes; no el tema).
+  // Se pagina el libro al abrirlo (salvo que ya se hiciera en otra sesión) y
+  // cuando cambia algo que mueve el texto (tamaño del lector, fuente, tamaño,
+  // interlineado o márgenes; no el tema).
   $effect(() => {
     if (!ready || !measureFrame || frameWidth === 0 || frameHeight === 0) return;
     void spine;
     void toc;
     // En modo continuo se mide con una columna: la clave depende de las columnas, no del modo.
     const key = [frameWidth, frameHeight, style.font, style.fontSize, style.lineHeight, style.margin, columns].join("|");
-    const cached = measured.get(key);
-    untrack(() => (pagination = cached ?? null));
-    if (cached) return;
+    const cached = untrack(
+      () => measured.get(key) ?? loadPagination(localStorage, storedKey(key), spine.length, toc.length),
+    );
+    pagination = cached;
+    if (cached) return remember(key, cached);
     const controller = new AbortController();
     const target = measureFrame;
     const timer = setTimeout(() => void measureBook(controller.signal, key), MEASURE_DELAY_MS);

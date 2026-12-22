@@ -16,17 +16,21 @@
 //! Los trabajos pedidos antes del último cambio de foco que quedan lejos de él
 //! se descartan sin llamar a PDFium: son páginas que el usuario ya pasó.
 //!
+//! Los trabajos seguidos del mismo libro comparten el archivo abierto: mostrar
+//! una página son varios (vista previa, página nítida, texto y precarga).
+//!
 //! La codificación JPEG no está aquí: no usa PDFium y se hace en paralelo en
 //! el hilo de la petición.
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::Duration;
 
 use nebula_core::BookId;
-use nebula_core::pdf::{PageText, PdfEngine, RawPage};
+use nebula_core::pdf::{PageText, PdfEngine, PdfFile, RawPage};
 use tokio::sync::oneshot;
 
 use crate::error::{CommandError, CommandResult};
@@ -35,6 +39,12 @@ use crate::error::{CommandError, CommandResult};
 /// del último cambio de foco se considera obsoleto. Cubre la precarga (hasta 4
 /// por delante en doble página) y las páginas montadas en modo vertical.
 const STALE_DISTANCE: u32 = 8;
+/// Trabajos que se atienden sin reabrir el archivo. PDFium conserva los datos
+/// de cada página que lee mientras el documento sigue abierto (medido: 1,3 MB
+/// por página en un PDF escaneado); reabrirlo de vez en cuando acota esa memoria.
+const JOBS_PER_OPEN: u32 = 16;
+/// Tiempo sin trabajo tras el que se cierra el archivo.
+const IDLE_CLOSE: Duration = Duration::from_secs(2);
 
 /// Trabajo pedido a PDFium.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,15 +175,56 @@ impl PdfQueue {
     }
 }
 
+/// Archivo abierto y trabajos atendidos con él.
+struct OpenFile<'a> {
+    file: PdfFile<'a>,
+    jobs: u32,
+}
+
+/// Archivo para el siguiente trabajo: el que ya está abierto, si es el mismo
+/// libro y no ha agotado sus trabajos, o recién abierto.
+fn file_for<'a, 'e>(
+    engine: &'e PdfEngine,
+    current: &'a mut Option<OpenFile<'e>>,
+    path: &Path,
+) -> nebula_core::CoreResult<&'a PdfFile<'e>> {
+    if current
+        .as_ref()
+        .is_some_and(|open| open.jobs >= JOBS_PER_OPEN || open.file.path() != path)
+    {
+        // Se cierra antes de abrir el nuevo para no tener los dos en memoria.
+        *current = None;
+    }
+    let open = match current {
+        Some(open) => open,
+        empty => empty.insert(OpenFile {
+            file: engine.open_file(path)?,
+            jobs: 0,
+        }),
+    };
+    open.jobs += 1;
+    Ok(&open.file)
+}
+
 /// Bucle del hilo de PDFium.
 fn run(engine: &PdfEngine, receiver: &mpsc::Receiver<Message>) {
     let mut scheduler = Scheduler::default();
+    let mut current = None;
     loop {
         if scheduler.is_empty() {
-            match receiver.recv() {
+            let message = if current.is_some() {
+                receiver.recv_timeout(IDLE_CLOSE)
+            } else {
+                receiver.recv().map_err(RecvTimeoutError::from)
+            };
+            match message {
                 Ok(message) => accept(&mut scheduler, message),
+                Err(RecvTimeoutError::Timeout) => {
+                    current = None;
+                    continue;
+                }
                 // Todos los emisores se soltaron: la app se cierra.
-                Err(mpsc::RecvError) => return,
+                Err(RecvTimeoutError::Disconnected) => return,
             }
         }
         // Se recoge todo lo que haya llegado para decidir con la cola completa.
@@ -189,15 +240,15 @@ fn run(engine: &PdfEngine, receiver: &mpsc::Receiver<Message>) {
             continue;
         }
         let Request { path, reply } = job.payload;
-        let result = match job.work {
-            Work::Render { width } => engine
-                .render_raw(&path, job.page, width)
-                .map(|raw| Some(Output::Page(raw))),
-            Work::Text => engine
-                .text(&path, job.page)
-                .map(|text| Some(Output::Text(text))),
-        };
-        let _ = reply.send(result);
+        let result = file_for(engine, &mut current, &path).and_then(|file| match job.work {
+            Work::Render { width } => file.render_raw(job.page, width).map(Output::Page),
+            Work::Text => file.text(job.page).map(Output::Text),
+        });
+        if result.is_err() {
+            // El archivo pudo cambiar o desaparecer: el siguiente trabajo lo reabre.
+            current = None;
+        }
+        let _ = reply.send(result.map(Some));
     }
 }
 

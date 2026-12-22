@@ -3,16 +3,17 @@
 //! PDFium se carga dinámicamente (`pdfium.dll`): si no está, la app sigue
 //! funcionando y solo los PDF quedan deshabilitados.
 //!
-//! Los documentos no se mantienen abiertos: cada render vuelve a abrir el
-//! archivo. PDFium lee el índice de objetos de forma perezosa, así que abrir es
-//! barato (1–5 ms medidos con PDF de 700+ páginas), y así la memoria no crece
-//! con el número de PDF consultados.
+//! Las operaciones de [`PdfEngine`] abren y cierran el archivo cada vez, así que
+//! la memoria no crece con el número de PDF consultados. Para varias operaciones
+//! seguidas sobre el mismo PDF está [`PdfFile`]: evita repetir la apertura y la
+//! búsqueda de la página, que en un documento de 750 páginas cuestan hasta 10 ms
+//! por operación, y volver a cargar las fuentes.
 //!
 //! El render se separa en dos pasos: [`PdfEngine::render_raw`] (PDFium, que
 //! está serializado) y [`RawPage::to_jpeg`] (CPU pura, paralelizable). Así quien
 //! llama puede codificar fuera del turno de PDFium.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use pdfium_render::prelude::{
     PdfBitmapFormat, PdfBookmark, PdfDocument, PdfDocumentMetadataTagType, PdfPage, PdfPageIndex,
@@ -324,13 +325,29 @@ impl PdfEngine {
     /// Renderiza una página a `width` píxeles de ancho (acotado) sin codificar.
     ///
     /// # Errors
-    /// - [`CoreError::PageOutOfRange`] si la página no existe.
-    /// - Errores de apertura o de render.
+    /// Errores de apertura y los de [`PdfFile::render_raw`].
     pub fn render_raw(&self, path: &Path, index: u32, width: u32) -> CoreResult<RawPage> {
-        let document = self.open(path)?;
-        let page = page(&document, path, index)?;
-        let width = width.clamp(MIN_RENDER_WIDTH, MAX_RENDER_WIDTH);
-        Self::render_page(&page, path, width, MAX_RENDER_WIDTH * 4)
+        self.open_file(path)?.render_raw(index, width)
+    }
+
+    /// Texto de una página con la posición de cada fragmento.
+    ///
+    /// # Errors
+    /// Errores de apertura y los de [`PdfFile::text`].
+    pub fn text(&self, path: &Path, index: u32) -> CoreResult<PageText> {
+        self.open_file(path)?.text(index)
+    }
+
+    /// Abre un PDF para hacer varias operaciones seguidas sobre él. El archivo
+    /// queda abierto mientras viva el resultado.
+    ///
+    /// # Errors
+    /// Errores de apertura: archivo inexistente, dañado o protegido.
+    pub fn open_file(&self, path: &Path) -> CoreResult<PdfFile<'_>> {
+        Ok(PdfFile {
+            document: self.open(path)?,
+            path: path.to_path_buf(),
+        })
     }
 
     fn render_page(
@@ -368,6 +385,38 @@ impl PdfEngine {
             layout,
         })
     }
+}
+
+/// PDF abierto (ver [`PdfEngine::open_file`]).
+pub struct PdfFile<'a> {
+    document: PdfDocument<'a>,
+    path: PathBuf,
+}
+
+impl std::fmt::Debug for PdfFile<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PdfFile")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PdfFile<'_> {
+    /// Ruta del archivo.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Renderiza una página a `width` píxeles de ancho (acotado) sin codificar.
+    ///
+    /// # Errors
+    /// - [`CoreError::PageOutOfRange`] si la página no existe.
+    /// - Errores de render.
+    pub fn render_raw(&self, index: u32, width: u32) -> CoreResult<RawPage> {
+        let page = page(&self.document, &self.path, index)?;
+        let width = width.clamp(MIN_RENDER_WIDTH, MAX_RENDER_WIDTH);
+        PdfEngine::render_page(&page, &self.path, width, MAX_RENDER_WIDTH * 4)
+    }
 
     /// Texto de una página con la posición de cada fragmento.
     ///
@@ -377,10 +426,10 @@ impl PdfEngine {
     ///
     /// # Errors
     /// - [`CoreError::PageOutOfRange`] si la página no existe.
-    /// - Errores de apertura o de PDFium.
-    pub fn text(&self, path: &Path, index: u32) -> CoreResult<PageText> {
-        let document = self.open(path)?;
-        let page = page(&document, path, index)?;
+    /// - Errores de PDFium.
+    pub fn text(&self, index: u32) -> CoreResult<PageText> {
+        let path = self.path.as_path();
+        let page = page(&self.document, path, index)?;
         let text = page.text().map_err(|e| pdf_error(path, e))?;
         // Se usa la misma transformación que el render (rotación incluida),
         // sobre una rejilla virtual, y se normaliza a fracciones de la página.

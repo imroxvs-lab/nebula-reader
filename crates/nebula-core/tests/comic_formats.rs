@@ -149,6 +149,132 @@ fn solid_seven_zip_pages_are_read_in_any_order() {
     assert_eq!(pages, [b"diez".to_vec(), b"uno".to_vec(), b"dos".to_vec()]);
 }
 
+/// CB7 sólido con los bloques indicados: cada uno, una lista de (nombre, contenido).
+fn make_solid_7z(dir: &Path, blocks: &[Vec<(String, Vec<u8>)>]) -> PathBuf {
+    let path = dir.join("bloques.cb7");
+    let mut writer =
+        ArchiveWriter::new(std::fs::File::create(&path).expect("crear")).expect("writer");
+    for block in blocks {
+        let entries = block
+            .iter()
+            .map(|(name, _)| ArchiveEntry::new_file(name))
+            .collect();
+        let readers = block
+            .iter()
+            .map(|(_, data)| SourceReader::new(Cursor::new(data.clone())))
+            .collect();
+        writer
+            .push_archive_entries(entries, readers)
+            .expect("bloque");
+    }
+    writer.finish().expect("cerrar").flush().expect("flush");
+    path
+}
+
+/// Contenido distinto y reconocible para cada página.
+fn page_bytes(page: usize) -> Vec<u8> {
+    format!("página {page} ")
+        .into_bytes()
+        .repeat(200 + page * 7)
+}
+
+/// Dos bloques sólidos de 15 páginas, almacenadas en orden alfabético
+/// (`p1, p10, p11…`), distinto del orden de lectura.
+fn two_block_comic(dir: &Path) -> PathBuf {
+    let mut pages: Vec<(String, Vec<u8>)> = (0..30)
+        .map(|page| (format!("p{}.jpg", page + 1), page_bytes(page)))
+        .collect();
+    pages.sort();
+    let second = pages.split_off(15);
+    make_solid_7z(dir, &[pages, second])
+}
+
+#[test]
+fn solid_blocks_are_read_forwards_backwards_and_with_jumps() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut archive = ComicArchive::open(two_block_comic(dir.path())).expect("abrir");
+    let forwards = 0..30;
+    let backwards = (0..30).rev();
+    let jumps = [20, 19, 21, 22, 3, 29, 0, 15, 14, 14];
+    for page in forwards.chain(backwards).chain(jumps) {
+        assert_eq!(
+            archive.read_page(page).expect("página").bytes,
+            page_bytes(page),
+            "página {page}"
+        );
+    }
+}
+
+#[test]
+fn oversized_solid_page_does_not_block_the_others() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let limits = nebula_core::ArchiveLimits {
+        max_page_bytes: page_bytes(28).len() as u64,
+        ..Default::default()
+    };
+    let mut archive =
+        ComicArchive::open_with_limits(two_block_comic(dir.path()), limits).expect("abrir");
+    assert!(matches!(
+        archive.read_page(29),
+        Err(CoreError::PageTooLarge { index: 29, .. })
+    ));
+    assert_eq!(archive.read_page(28).expect("página").bytes, page_bytes(28));
+}
+
+#[test]
+fn damaged_solid_archive_reports_an_error_and_stays_usable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = two_block_comic(dir.path());
+    let mut bytes = std::fs::read(&path).expect("leer");
+    // Estropea los datos comprimidos del primer bloque (la cabecera ocupa 32 bytes).
+    for byte in &mut bytes[40..120] {
+        *byte ^= 0x5a;
+    }
+    std::fs::write(&path, bytes).expect("escribir");
+    let mut archive = ComicArchive::open(&path).expect("abrir");
+    // `p1.jpg` está en el primer bloque y `p9.jpg` en el segundo.
+    for _ in 0..2 {
+        assert!(matches!(
+            archive.read_page(0),
+            Err(CoreError::Archive { .. })
+        ));
+        assert_eq!(archive.read_page(8).expect("página").bytes, page_bytes(8));
+    }
+}
+
+#[test]
+fn closing_a_solid_archive_releases_the_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let seven_z = two_block_comic(dir.path());
+    let rar = dir.path().join("solido.cbr");
+    std::fs::copy(fixture("solid.cbr"), &rar).expect("copiar");
+    for path in [seven_z, rar] {
+        let mut archive = ComicArchive::open(&path).expect("abrir");
+        archive.read_page(0).expect("página");
+        drop(archive);
+        std::fs::remove_file(&path).expect("borrar tras cerrar");
+    }
+}
+
+#[test]
+fn solid_rar_pages_do_not_depend_on_the_reading_order() {
+    let read = |order: &[usize]| {
+        let mut archive = ComicArchive::open(fixture("solid.cbr")).expect("abrir");
+        let mut pages: Vec<(usize, Vec<u8>)> = order
+            .iter()
+            .map(|&page| (page, archive.read_page(page).expect("página").bytes))
+            .collect();
+        pages.sort();
+        pages
+    };
+    let count = ComicArchive::open(fixture("solid.cbr"))
+        .expect("abrir")
+        .page_count();
+    let forwards: Vec<usize> = (0..count).collect();
+    let backwards: Vec<usize> = (0..count).rev().collect();
+    assert_eq!(read(&forwards), read(&backwards));
+}
+
 #[test]
 fn zip_named_cbr_is_detected_by_signature() {
     let dir = tempfile::tempdir().expect("tempdir");

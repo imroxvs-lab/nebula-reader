@@ -5,8 +5,9 @@
 //!     <pdfium.dll> <archivo.pdf> [ancho=1536] [páginas…]
 //! ```
 //! Por cada página separa el render de PDFium, la codificación JPEG, la vista
-//! previa de baja resolución y la extracción de texto. Sin páginas indicadas
-//! mide la primera, la 150, la 300 y la última.
+//! previa de baja resolución y la extracción de texto. Al final repite render,
+//! vista previa y texto con el archivo ya abierto, como hace la cola de la app.
+//! Sin páginas indicadas mide la primera, la 150, la 300 y la última.
 #![allow(clippy::print_stdout, clippy::print_stderr)] // Herramienta de consola.
 
 use std::path::{Path, PathBuf};
@@ -41,7 +42,9 @@ fn run(
     width: u32,
     pages: Vec<u32>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let start = Instant::now();
     let engine = PdfEngine::load(dll)?;
+    println!("motor cargado en {:.1?}", start.elapsed());
     let start = Instant::now();
     let info = engine.info(pdf)?;
     println!(
@@ -66,7 +69,7 @@ fn run(
     } else {
         pages
     };
-    for page in pages {
+    for &page in &pages {
         let start = Instant::now();
         let raw = engine.render_raw(pdf, page, width)?;
         let rendered = start.elapsed();
@@ -85,6 +88,21 @@ fn run(
             jpeg.jpeg.len() / 1024,
             rendered + encoded,
             text.spans.len()
+        );
+    }
+    let file = engine.open_file(pdf)?;
+    for page in pages {
+        let start = Instant::now();
+        file.render_raw(page, width)?;
+        let rendered = start.elapsed();
+        let start = Instant::now();
+        file.render_raw(page, PREVIEW_WIDTH)?;
+        let preview = start.elapsed();
+        let start = Instant::now();
+        file.text(page)?;
+        println!(
+            "p{page:>5}: archivo abierto: render {rendered:>7.1?} | previa sin JPEG {preview:>6.1?} | texto {:>6.1?}",
+            start.elapsed()
         );
     }
     Ok(())

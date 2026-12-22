@@ -6,13 +6,19 @@
 //! 2. [`Library::add_scanned`] inserta el resultado en una sola transacción.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 use walkdir::WalkDir;
 
 use crate::domain::{BookFormat, ImportFailure, ImportReport, NewBook, Timestamp};
 use crate::error::{CoreError, CoreResult};
 use crate::library::{InsertOutcome, Library};
-use crate::metadata::read_metadata;
+use crate::metadata::{BookMetadata, read_metadata};
+
+/// Archivos cuyos metadatos se leen a la vez. Más hilos apenas ganan y, con
+/// cómics sólidos, cada uno ocupa la memoria de su descompresor.
+const METADATA_THREADS: usize = 4;
 
 /// Resultado de recorrer las rutas a importar.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -35,7 +41,7 @@ pub struct ScanOutcome {
 /// bloque: cada problema se anota en [`ScanOutcome::failures`].
 pub fn scan_paths<P: AsRef<Path>>(paths: &[P]) -> ScanOutcome {
     let mut outcome = collect_paths(paths);
-    outcome.books = outcome.books.into_iter().map(enrich).collect();
+    outcome.books = enrich_all(outcome.books);
     outcome
 }
 
@@ -112,16 +118,63 @@ fn scan_dir(dir: &Path, outcome: &mut ScanOutcome) {
     }
 }
 
-/// Añade los metadatos del archivo. Un archivo ilegible se importa igualmente
-/// (con el título del nombre): al abrirlo, el usuario verá el error concreto.
-pub(crate) fn enrich(book: NewBook) -> NewBook {
-    match read_metadata(&book.path, book.format) {
-        Ok(metadata) => book.with_metadata(metadata),
-        Err(error) => {
-            tracing::debug!(path = %book.path.display(), %error, "sin metadatos");
-            book
+/// Añade los metadatos de cada archivo, leyendo varios a la vez y conservando
+/// el orden. Un archivo ilegible se importa igualmente (con el título del
+/// nombre): al abrirlo, el usuario verá el error concreto.
+pub(crate) fn enrich_all(books: Vec<NewBook>) -> Vec<NewBook> {
+    let next = AtomicUsize::new(0);
+    let read_pending = || {
+        let mut found = Vec::new();
+        while let Some((index, book)) = {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            books.get(index).map(|book| (index, book))
+        } {
+            if let Some(metadata) = metadata_of(book) {
+                found.push((index, metadata));
+            }
         }
-    }
+        found
+    };
+
+    let mut metadata = vec![None; books.len()];
+    thread::scope(|scope| {
+        // Este hilo también lee. Si el sistema no deja crear los demás, los
+        // que haya terminan el trabajo.
+        let helpers: Vec<_> = (1..METADATA_THREADS.min(books.len()))
+            .filter_map(|_| {
+                thread::Builder::new()
+                    .name("metadatos".to_owned())
+                    .spawn_scoped(scope, read_pending)
+                    .ok()
+            })
+            .collect();
+        let own = read_pending();
+        let others = helpers.into_iter().flat_map(|helper| {
+            helper
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        });
+        for (index, found) in own.into_iter().chain(others) {
+            metadata[index] = Some(found);
+        }
+    });
+
+    books
+        .into_iter()
+        .zip(metadata)
+        .map(|(book, metadata)| match metadata {
+            Some(metadata) => book.with_metadata(metadata),
+            None => book,
+        })
+        .collect()
+}
+
+fn metadata_of(book: &NewBook) -> Option<BookMetadata> {
+    read_metadata(&book.path, book.format)
+        .inspect_err(|error| {
+            tracing::debug!(path = %book.path.display(), %error, "sin metadatos");
+        })
+        .ok()
 }
 
 impl ScanOutcome {
@@ -322,6 +375,44 @@ mod tests {
             meta.map(|m| (m.series, m.author)),
             Some((Some("Saga".to_owned()), Some("Vaughan".to_owned())))
         );
+    }
+
+    #[test]
+    fn each_book_keeps_its_own_metadata_and_order() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().expect("directorio temporal");
+        for n in 0..40 {
+            let path = dir.path().join(format!("{n:02}.cbz"));
+            if n % 7 == 0 {
+                fs::write(path, b"no es un zip").expect("crear archivo");
+                continue;
+            }
+            let mut zip = zip::ZipWriter::new(fs::File::create(&path).expect("crear"));
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file("ComicInfo.xml", options).expect("entrada");
+            write!(zip, "<ComicInfo><Series>Serie {n}</Series></ComicInfo>").expect("escribir");
+            zip.start_file("01.jpg", options).expect("entrada");
+            zip.finish().expect("cerrar");
+        }
+
+        let found: Vec<_> = scan_paths(&[dir.path()])
+            .books
+            .into_iter()
+            .map(|book| (book.path.file_name().map(ToOwned::to_owned), book.metadata))
+            .collect();
+        let expected: Vec<_> = (0..40)
+            .map(|n| {
+                let series = (n % 7 != 0).then(|| format!("Serie {n}"));
+                (
+                    Some(format!("{n:02}.cbz").into()),
+                    BookMetadata {
+                        series,
+                        ..BookMetadata::default()
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(found, expected);
     }
 
     #[test]
